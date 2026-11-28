@@ -59,6 +59,19 @@ class GitError(RuntimeError):
     pass
 
 
+# A fetch that could not reach GitHub ("unable to access …: Recv failure: Operation timed
+# out", a reset, a 5xx from the smart-HTTP endpoint) is tried again after these pauses;
+# a push or a missing-ref failure is not.
+FETCH_RETRY_DELAYS_SECONDS = (2.0, 5.0)
+_TRANSIENT_FETCH = re.compile(
+    r"unable to access|Could not resolve host|Connection (?:reset|timed out|refused)|"
+    r"Operation timed out|early EOF|RPC failed|The requested URL returned error: 5\d\d|"
+    r"remote end hung up unexpectedly",
+    re.IGNORECASE,
+)
+_sleep = time.sleep
+
+
 class Git:
     def __init__(self, cwd: str):
         self.cwd = cwd
@@ -68,7 +81,13 @@ class Git:
         if env:
             full_env = dict(os.environ)
             full_env.update(env)
-        result = subprocess.run(["git", *args], cwd=self.cwd, capture_output=True, text=True, env=full_env)
+        retries = FETCH_RETRY_DELAYS_SECONDS if args[:1] == ("fetch",) else ()
+        for attempt in range(len(retries) + 1):
+            result = subprocess.run(["git", *args], cwd=self.cwd, capture_output=True, text=True, env=full_env)
+            if (result.returncode == 0 or attempt == len(retries)
+                    or not _TRANSIENT_FETCH.search(result.stderr or "")):
+                break
+            _sleep(retries[attempt])
         if check and result.returncode != 0:
             raise GitError(f"git {' '.join(args)}: {result.stderr.strip() or result.stdout.strip()}")
         return result

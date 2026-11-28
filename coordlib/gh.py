@@ -32,6 +32,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -43,6 +44,13 @@ from . import budget, cache
 # GITHUB_API_URL names anything else).
 GITHUB_API = "https://api.github.com"
 CALL_TIMEOUT_SECONDS = 30
+# A read GitHub drops mid-answer (IncompleteRead, a reset, a timeout) or answers with a
+# gateway error (500/502/503/504) is tried again after these pauses before it fails the
+# command. Only reads repeat (a GET, or coord's GraphQL, which is queries only): a write
+# that may have landed is never sent twice.
+TRANSIENT_STATUSES = frozenset({500, 502, 503, 504})
+RETRY_DELAYS_SECONDS = (2.0, 5.0)
+_sleep = time.sleep
 
 
 class GitHubError(RuntimeError):
@@ -362,6 +370,22 @@ class GitHub:
         data = json.dumps(body).encode() if body is not None else None
         request = api_request(method, url, bearer, data)
         resource = "graphql" if url.rstrip("/").endswith("/graphql") else "core"
+        retries = RETRY_DELAYS_SECONDS if kind == "read" else ()
+        for attempt in range(len(retries) + 1):
+            try:
+                return self._http_once(request, method, url, kind, bearer, principal, resource)
+            except GitHubError as error:
+                transient = getattr(error, "transient", False)
+                if not transient or attempt == len(retries):
+                    raise
+                _sleep(retries[attempt])
+                self.calls += 1
+        raise AssertionError("unreachable")  # pragma: no cover
+
+    def _http_once(self, request: urllib.request.Request, method: str, url: str, kind: str,
+                   bearer: str, principal: str, resource: str) -> Tuple[Any, Dict[str, str]]:
+        """One attempt of `_http`'s call. A GitHubError it raises carries `transient`: True
+        when the same read may well succeed a few seconds later."""
         try:
             with api_open(request, timeout=CALL_TIMEOUT_SECONDS) as response:
                 raw = response.read().decode()
@@ -388,9 +412,13 @@ class GitHub:
                 detail += f" (accepted permissions: {accepted})"
             failure = GitHubError(f"HTTP {error.code} {method} {url}: {detail}")
             failure.status, failure.resource = error.code, resource
+            failure.transient = error.code in TRANSIENT_STATUSES  # type: ignore[attr-defined]
             raise failure from error
         except (urllib.error.URLError, OSError, http.client.HTTPException, UnicodeDecodeError) as error:
-            raise GitHubError(f"{method} {url}: {type(error).__name__}: {error}") from error
+            failure = GitHubError(f"{method} {url}: {type(error).__name__}: {error}")
+            # A bad byte is GitHub's answer, not a dropped connection: no second try.
+            failure.transient = not isinstance(error, UnicodeDecodeError)  # type: ignore[attr-defined]
+            raise failure from error
         return _response_json(raw), headers
 
     # MARK: - API
