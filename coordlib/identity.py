@@ -91,7 +91,7 @@ def remote_branch_head(branch: str, cwd: Optional[str] = None) -> Optional[str]:
     remote cannot be read or has no such branch."""
     try:
         result = subprocess.run(["git", "ls-remote", "origin", f"refs/heads/{branch}"], capture_output=True,
-                                text=True, cwd=cwd, timeout=20)
+                                text=True, encoding="utf-8", errors="replace", cwd=cwd, timeout=20)
     except (OSError, subprocess.TimeoutExpired):
         return None
     if result.returncode != 0:

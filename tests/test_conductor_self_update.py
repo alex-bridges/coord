@@ -34,7 +34,7 @@ def git(cwd: Path, *args: str) -> str:
                GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.invalid",
                GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
     return subprocess.run(["git", "-C", str(cwd), *args], check=True, capture_output=True, text=True,
-                          env=env).stdout.strip()
+                          encoding="utf-8", errors="replace", env=env).stdout.strip()
 
 
 @unittest.skipUnless(shutil.which("git"), "needs git")

@@ -1583,7 +1583,8 @@ def refresh_checkout(git: Callable[[List[str]], Tuple[int, str]], branch: Option
 
 def run_git(home: str, args: List[str]) -> Tuple[int, str]:
     try:
-        done = subprocess.run(["git", "-C", home] + args, capture_output=True, text=True, timeout=120)
+        done = subprocess.run(["git", "-C", home] + args, capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", timeout=120)
         return done.returncode, done.stdout
     except (OSError, subprocess.TimeoutExpired):
         return 1, ""
