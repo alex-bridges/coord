@@ -635,11 +635,11 @@ class CodexRoundThreeTests(unittest.TestCase):
         try:
             args = cli.parser().parse_args(["train", "add", "101"])
             with open(os.devnull, "w") as quiet:
-                saved, sys.stdout = sys.stdout, quiet
+                saved, sys.stdout, sys.stderr = (sys.stdout, sys.stderr), quiet, quiet
                 try:
                     self.assertEqual(cli.cmd_train_add(args, Fake()), 0)
                 finally:
-                    sys.stdout = saved
+                    sys.stdout, sys.stderr = saved
         finally:
             cli.get_snapshot = original
         comment = calls.index(("POST", "repos/{repo}/issues/101/comments"))
@@ -1845,6 +1845,134 @@ class RenderTests(unittest.TestCase):
         empty = {"schema": 1, "generatedAt": snapshot.iso(NOW), "repo": "o/r", "main": {}, "prs": [], "claims": [],
                  "overlaps": [], "train": [], "runs": {"running": [], "queued": []}, "messages": []}
         self.assertIn("nothing open", render.board(empty, "me"))
+
+
+class TrainAddHeadCheckTests(unittest.TestCase):
+    """`train add` right after a push read the pre-push head from GitHub, printed "ready
+    now", and the train then dropped the PR for a head move (#1734). It now compares
+    GitHub's head with the branch's head on origin (`git ls-remote`), or with `--head`,
+    and re-reads GitHub's head at most twice before refusing. Every test fakes git and
+    GitHub; nothing reaches the network."""
+
+    OLD, NEW = "a" * 40, "b" * 40
+
+    def setUp(self):
+        self.calls = []
+        self.github_heads = []  # what each `pulls/101` re-read returns, in order
+        # getattr: the same tests run (red) against the code before #1734, which had none of these.
+        self.saved = {(module, name): getattr(module, name, None) for module, name in (
+            (cli, "get_snapshot"), (cli, "HEAD_PROPAGATION_WAIT"), (identity, "origin_repo"),
+            (identity, "remote_branch_head"))}
+        pr = snapshot.summarize_pr(pr_node(reactions={"nodes": [reaction("THUMBS_UP", 30)]}))  # head OLD, ready
+        cli.get_snapshot = lambda gh, max_age: {"prs": [pr], "claims": []}
+        cli.HEAD_PROPAGATION_WAIT = 0
+        self.origin = "o/r"
+        self.remote = self.OLD
+        identity.origin_repo = lambda cwd=None: self.origin
+        identity.remote_branch_head = lambda branch, cwd=None: self.remote
+
+    def tearDown(self):
+        for (module, name), value in self.saved.items():
+            setattr(module, name, value)
+
+    def fake(self):
+        test = self
+
+        class Fake:
+            repo, owner, name = "o/r", "o", "r"
+
+            def rest(self, path, method="GET", body=None):
+                test.calls.append((method, path, body))
+                if method == "GET" and path == "repos/{repo}/pulls/101":
+                    return {"head": {"sha": test.github_heads.pop(0)}}
+                return {"html_url": "h"}
+
+            def dispatch_workflow(self, *args, **kwargs):
+                test.calls.append(("DISPATCH", args[0], None))
+
+        return Fake()
+
+    def add(self, *extra):
+        out, err = io.StringIO(), io.StringIO()
+        saved = sys.stdout, sys.stderr
+        sys.stdout, sys.stderr = out, err
+        try:
+            code = cli.cmd_train_add(cli.parser().parse_args(["train", "add", "101", *extra]), self.fake())
+        finally:
+            sys.stdout, sys.stderr = saved
+        return code, out.getvalue(), err.getvalue()
+
+    def writes(self):
+        return [path for method, path, _ in self.calls if method == "POST"]
+
+    def recorded_head(self):
+        bodies = [body["body"] for method, path, body in self.calls if path.endswith("/comments") and method == "POST"]
+        self.assertEqual(len(bodies), 1)
+        return marker.decode(bodies[0])["head"]
+
+    def pull_reads(self):
+        return [path for method, path, _ in self.calls if method == "GET" and path.startswith("repos/{repo}/pulls/")]
+
+    def test_a_head_github_has_not_caught_up_with_is_refused_not_added(self):
+        """Mutation caught: recording the board's (pre-push) head without comparing it with
+        origin's, which printed "ready now" for a PR the train then dropped (#1730, #1731)."""
+        self.remote = self.NEW
+        self.github_heads = [self.OLD, self.OLD]
+        code, out, err = self.add()
+        self.assertEqual(code, cli.EXIT_CONFLICT)
+        self.assertIn(f"head still propagating: GitHub {self.OLD}, remote {self.NEW}; re-run train add", err)
+        self.assertNotIn("ready now", out)
+        self.assertEqual(self.writes(), [], "no record, no label")
+        self.assertEqual(len(self.pull_reads()), 2, "at most two extra REST reads per train add")
+
+    def test_a_head_github_catches_up_with_is_recorded_without_claiming_ready(self):
+        """Mutation caught: recording the board's head after GitHub's re-read shows the pushed
+        one, or calling the PR "ready now" from the board's read of the earlier head."""
+        self.remote = self.NEW
+        self.github_heads = [self.OLD, self.NEW]
+        code, out, err = self.add()
+        self.assertEqual(code, cli.EXIT_OK, err)
+        self.assertEqual(self.recorded_head(), self.NEW)
+        self.assertIn(f"added #101 at {self.NEW[:9]}", out)
+        self.assertNotIn("ready now", out)
+        self.assertEqual(len(self.pull_reads()), 2)
+
+    def test_agreeing_heads_cost_no_extra_read(self):
+        """Mutation caught: re-reading GitHub's head when the board already shows origin's."""
+        code, out, err = self.add()
+        self.assertEqual(code, cli.EXIT_OK, err)
+        self.assertEqual(self.recorded_head(), self.OLD)
+        self.assertIn("ready now", out)
+        self.assertEqual(self.pull_reads(), [])
+
+    def test_a_checkout_of_another_repository_skips_the_comparison_and_says_so(self):
+        """Mutation caught: comparing with an origin that is not the PR's repository, or
+        skipping the comparison silently."""
+        self.origin = "someone/else"
+        self.remote = self.NEW
+        code, out, err = self.add()
+        self.assertEqual(code, cli.EXIT_OK, err)
+        self.assertIn("not comparing #101's head with git ls-remote (this checkout's origin is not o/r)", err)
+        self.assertEqual(self.recorded_head(), self.OLD)
+        self.assertEqual(self.pull_reads(), [])
+
+    def test_head_names_the_pushed_sha_and_is_refused_while_github_shows_another(self):
+        """Mutation caught: `train add --head` recording when GitHub's head is not the given
+        sha (before #1734 there was no `--head` at all)."""
+        self.github_heads = [self.OLD, self.OLD]
+        code, out, err = self.add("--head", self.NEW)
+        self.assertEqual(code, cli.EXIT_CONFLICT)
+        self.assertIn(f"#101 is at {self.OLD} on GitHub, not --head {self.NEW}", err)
+        self.assertEqual(self.writes(), [])
+        self.assertLessEqual(len(self.pull_reads()), 2)
+
+    def test_head_that_github_shows_is_recorded(self):
+        """Mutation caught: `--head` refused, or another head recorded, when it is GitHub's head."""
+        self.remote = None  # `--head` is the expectation; origin is not read
+        code, out, err = self.add("--head", self.OLD.upper())
+        self.assertEqual(code, cli.EXIT_OK, err)
+        self.assertEqual(self.recorded_head(), self.OLD)
+        self.assertEqual(self.pull_reads(), [])
 
 
 if __name__ == "__main__":

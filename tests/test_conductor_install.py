@@ -267,11 +267,12 @@ class ConductorInstallTests(unittest.TestCase):
             text=True, capture_output=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual([event["args"] for event in self.read_events()[event_count:]], [
-            ["-C", str(self.checkout), "status", "--porcelain"],
+            ["-C", str(self.checkout), "status", "--porcelain", "--untracked-files=no"],
             ["-C", str(self.checkout), "symbolic-ref", "-q", "HEAD"],
             ["-C", str(self.checkout), "check-ref-format", "--branch", "main"],
             ["-C", str(self.checkout), "fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main"],
-            ["-C", str(self.checkout), "checkout", "-q", "--detach", "refs/remotes/origin/main"],
+            ["-C", str(self.checkout), "rev-parse", "--verify", "HEAD"],
+            ["-C", str(self.checkout), "rev-parse", "--verify", "refs/remotes/origin/main"],
         ])
 
     def test_refresh_preserves_no_wake_and_operator_environment(self):

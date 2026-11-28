@@ -73,6 +73,36 @@ def git_branch(cwd: Optional[str] = None) -> str:
         return ""
 
 
+def origin_repo(cwd: Optional[str] = None) -> str:
+    """`owner/name` of this checkout's `origin` remote, lower-cased; "" when there is no
+    such remote or its URL names no GitHub repository."""
+    from .gh import repo_from_remote_url  # gh imports nothing from here, but keep identity's imports light
+    try:
+        url = subprocess.run(["git", "remote", "get-url", "origin"], capture_output=True, text=True,
+                             cwd=cwd, timeout=5).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return (repo_from_remote_url(url) or "").lower()
+
+
+def remote_branch_head(branch: str, cwd: Optional[str] = None) -> Optional[str]:
+    """The commit `origin`'s `refs/heads/<branch>` points at, read with `git ls-remote`
+    (git's own transport, not the REST API, so it spends no API budget). None when the
+    remote cannot be read or has no such branch."""
+    try:
+        result = subprocess.run(["git", "ls-remote", "origin", f"refs/heads/{branch}"], capture_output=True,
+                                text=True, encoding="utf-8", errors="replace", cwd=cwd, timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode != 0:
+        return None
+    for line in result.stdout.splitlines():
+        sha, _, ref = line.partition("\t")
+        if ref.strip() == f"refs/heads/{branch}" and re.fullmatch(r"[0-9a-f]{40}", sha.strip().lower()):
+            return sha.strip().lower()
+    return None
+
+
 def detached_description(cwd: Optional[str] = None) -> str:
     """For a checkout with no branch (a cloud session checks out FETCH_HEAD)."""
     try:
