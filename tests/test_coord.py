@@ -986,6 +986,8 @@ class RestFallbackTests(unittest.TestCase):
                     {"id": 2, "in_reply_to_id": 1, "user": {"login": "example-owner"}, "created_at": t(20)},
                     {"id": 3, "in_reply_to_id": None, "user": {"login": BOT}, "created_at": t(15)},
                 ]
+            if "pulls/7/reviews" in path:
+                return []
             raise AssertionError(path)
 
     def test_a_graphql_403_falls_back_to_rest_and_stays_there(self):

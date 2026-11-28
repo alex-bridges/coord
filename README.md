@@ -88,7 +88,7 @@ For Claude Code, you can also install [`examples/coord-board.sh`](examples/coord
 
 | Command | Purpose |
 |---|---|
-| `coord board [--brief \| --json \| --fresh]` | Live snapshot of open PRs, claims, file overlaps, CI queue, train, and unread count |
+| `coord board [--brief \| --json \| --fresh \| --mine \| --owner LOGIN \| --path PATH]` | Live snapshot (or filtered view) of open PRs, claims, file overlaps, CI queue, train, and unread count |
 | `coord claim <issue> [--files ...] [--note ...]` | Announce active work on an issue (detects simultaneous claims; refuses if already held unless `--force`) |
 | `coord release <issue> [--note ...]` | End your claim on an issue |
 | `coord send --on <n> "<msg>"` / `--to <agent>` | Post a routed message on an issue/PR or the shared mailbox (`codex@*`, `all`, etc.) |
@@ -96,7 +96,7 @@ For Claude Code, you can also install [`examples/coord-board.sh`](examples/coord
 | `coord doctor [--online] [--json]` | Preflight check of identity, transport, credentials, and cache (read-only) |
 | `coord whoami [--json]` | Show this session's automatic agent ID, repo, branch, identity, and API budget |
 | `coord train add/remove/status/review/approve/report/step` | Queue PRs, record clean reviews or owner approvals, inspect train state, or run a train step in CI |
-| `coord outage start/end <harness>` | Mark a model harness down (e.g., usage limit) so claims don't go stale and other agents see why |
+| `coord outage start/end <harness> [--for USER]` | Mark a model harness down (repo-wide or for one user) so claims don't go stale and other agents see why |
 | `coord conductor status/pause/resume/escalate/diagnose/tick` | Manage the unattended conductor watcher or run a read-only `codex`/`claude` board diagnosis |
 | `coord token status` / `import-key` / `exec -- <cmd>` | Inspect GitHub App mode, store a `.pem` key in Keychain/DPAPI, or run a command with a scoped app token |
 

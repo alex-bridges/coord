@@ -6,7 +6,7 @@ import datetime as dt
 import re
 from typing import Any, Dict, List, Optional
 
-from . import outage, review, train
+from . import config, outage, review, train
 
 
 def ago(value: Optional[str], now: dt.datetime) -> str:
@@ -81,14 +81,21 @@ def _ci_verdict_words(ci: Dict[str, Any]) -> str:
 
 def codex_words(pr: Dict[str, Any]) -> str:
     codex = pr["codex"]
+    human_reviews = pr.get("humanReviews") or {}
+    gh_approved = human_reviews.get("approvedAtHeadBy") or []
     if codex["reviewing"]:
         words = "Codex reviewing"
     elif codex["approved"]:
         words = "Codex approved"
+    elif gh_approved and config.get("accept_github_approvals"):
+        words = "approved by " + ", ".join("@" + u for u in gh_approved)
     elif codex["stale"]:
         words = "Codex approval predates head"
     else:
         words = "Codex no approval"
+    blockers = human_reviews.get("changesRequestedBy") or []
+    if blockers:
+        words += ", changes requested by " + ", ".join("@" + u for u in blockers)
     if pr["unansweredFindings"]:
         words += f", {pr['unansweredFindings']} unanswered finding" + ("s" if pr["unansweredFindings"] != 1 else "")
     return words
@@ -123,7 +130,8 @@ def active_outages(snapshot: Dict[str, Any], now: dt.datetime) -> List[Dict[str,
 
 def outage_line(window: Dict[str, Any], now: dt.datetime) -> str:
     until = window["end"]
-    return (f"OUTAGE  {window['harness']} agents are down until {until.strftime('%a %H:%MZ')} "
+    target = f" for @{window['for']}" if window.get("for") else ""
+    return (f"OUTAGE  {window['harness']} agents{target} are down until {until.strftime('%a %H:%MZ')} "
             f"(in {ago(snapshot_iso(now), until)})" + (f": {_clip(window['reason'], 80)}" if window.get("reason") else "")
             + ". Messages to them wait; their claims do not go stale; the train keeps running.")
 
@@ -136,7 +144,7 @@ def conductor_state(snapshot: Dict[str, Any], now: dt.datetime) -> str:
     """One word for the brief: up, paused, down (an outage), stale (no live beat) or absent."""
     info = snapshot.get("conductor") or {}
     hosts = info.get("hosts") or []
-    if any(outage.affects(w["harness"], "conductor@") for w in active_outages(snapshot, now)):
+    if any(not w.get("for") and outage.affects(w["harness"], "conductor@") for w in active_outages(snapshot, now)):
         return "down (outage)"
     if info.get("pause"):
         return "paused"
@@ -185,15 +193,18 @@ def conductor_lines(snapshot: Dict[str, Any], now: dt.datetime) -> List[str]:
     return lines
 
 
-def board(snapshot: Dict[str, Any], me: str, unread: Optional[int] = None, budget: Optional[str] = None) -> str:
+def board(snapshot: Dict[str, Any], me: str, unread: Optional[int] = None, budget: Optional[str] = None,
+          filters: Optional[List[str]] = None) -> str:
     """`budget`: the API budget line (budget.header_words), current rather than cached."""
     now = review.parse_time(snapshot["generatedAt"]) or dt.datetime.now(dt.timezone.utc)
     lines: List[str] = []
     cache = f" · cached {snapshot['cacheAgeSeconds']}s" if snapshot.get("cacheAgeSeconds") is not None else ""
+    filt = f" · filtered: {', '.join(filters)}" if filters else ""
     lines.append(
         f"{snapshot['repo']} board · {snapshot['main'].get('name') or 'main'} {snapshot['main'].get('sha', '')[:9]} · "
         f"{snapshot['generatedAt']} · {snapshot.get('apiCalls', '?')} API calls{cache}"
         + (f" · {budget}" if budget else "")
+        + filt
         + (f" · {stale_words(snapshot)}" if snapshot.get("stale") else "")
     )
     lines.append(f"you: {me}")
@@ -207,9 +218,10 @@ def board(snapshot: Dict[str, Any], me: str, unread: Optional[int] = None, budge
     for pr in snapshot["prs"]:
         owner = claim_owner(snapshot, pr)
         who = f" · {owner['agent']}" if owner else ""
+        author = f" by @{pr['author']}" if pr.get("author") else ""
         draft = " · draft" if pr["isDraft"] else ""
         in_train = " · in train" if train.TRAIN_LABEL in pr["labels"] else ""
-        lines.append(f"  PR #{pr['number']}  {pr['branch']}{draft}{in_train}{who}")
+        lines.append(f"  PR #{pr['number']}  {pr['branch']}{draft}{in_train}{author}{who}")
         lines.append(f"      {_clip(pr['title'], 70)}")
         lines.append(f"      {ci_words(pr['ci'])} · {codex_words(pr)} · updated {ago(pr['updatedAt'], now)} ago")
         if pr.get("filesTruncated"):
@@ -297,7 +309,8 @@ def brief(snapshot: Dict[str, Any], me: str, unread: Optional[int] = None, limit
     lines = [f"coord ({me}): " + ", ".join(parts)]
     windows = active_outages(snapshot, now)
     for window in windows[:limit]:
-        lines.append(f"  outage: {_brief_identity(window['harness'])} until {window['end'].strftime('%a %H:%MZ')}")
+        who_for = f" (@{_brief_identity(window['for'])})" if window.get("for") else ""
+        lines.append(f"  outage: {_brief_identity(window['harness'])}{who_for} until {window['end'].strftime('%a %H:%MZ')}")
     if len(windows) > limit:
         lines.append(f"  {len(windows) - limit} more outages")
     for pr in snapshot["prs"][:limit]:

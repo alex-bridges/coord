@@ -64,7 +64,7 @@ def _wake(value: Any) -> bool:
 _FIELDS: Dict[str, Callable[[Any], bool]] = {
     **{name: _text for name in (
         "branch", "note", "head", "by", "batch", "tip", "hold", "reason", "mode",
-        "host", "beat", "until", "at",
+        "host", "beat", "until", "at", "human", "for",
     )},
     "agent": _nonempty_text, "event": _nonempty_text, "harness": _nonempty_text,
     "issue": _positive_int, "pr": _positive_int, "on": _positive_int,

@@ -18,10 +18,14 @@ missing key stops with a message naming it.
 | Key | Default | Used for |
 |---|---|---|
 | `default_branch` | none: asked from GitHub | the branch the train builds on and the board treats as trunk |
-| `owner_login` | the repository's owner | who approves carve-outs and whose attestations count |
-| `owner_mention` | `@` + `owner_login` | what notices @-mention to reach the owner |
-| `needs_owner_label` | `needs-owner` | label that holds a carve-out PR until the owner approves its head |
+| `owner_login` | the repository's owner | primary human login (merged with `owner_logins`) |
+| `owner_logins` | `[]` | list of trusted maintainer logins whose approvals, clean reviews, handoffs, and conductor controls count |
+| `owner_mention` | `@` + `owner_logins` | what notices @-mention to reach the owner(s) |
+| `needs_owner_label` | `needs-owner` | label that holds a carve-out PR until an owner approves its head |
 | `owner_approved_label` | `owner-approved` | label applied when `coord train approve` records owner approval |
+| `count_human_review_threads` | `false` | count unresolved review threads started by humans (other than the PR author) as `unansweredFindings` |
+| `accept_github_approvals` | `false` | accept native GitHub `APPROVED` reviews at the exact PR head by trusted maintainers as clean reviews |
+| `disallow_self_approve` | `false` | forbid PR authors from approving or review-attesting their own PRs |
 | `reviewer_bot_login` | none: reviewer disabled | the reviewer app's login, e.g. `my-bot[bot]` |
 | `coord_app_login` | none | the GitHub App coord itself posts as in app mode (its `app_login`, e.g. `my-coord-app[bot]`); its handoff, ack, give-up and mailbox records count. `coord doctor` warns when this machine's app posts as another login |
 | `reviewer_trigger` | none | the PR comment that requests a review, e.g. `@my-bot review` |
@@ -81,7 +85,7 @@ session-start hook). `--fresh` bypasses the cache.
 ## Commands
 
 ```bash
-coord board            # everything in flight; --brief, --json, --fresh
+coord board            # everything in flight; --brief, --json, --fresh, --mine, --owner LOGIN, --path PATH
 coord whoami           # this agent's id, repo, branch
 coord doctor           # offline identity, runtime, transport and cache preflight
 coord doctor --online --json # verify one repository read; never tests writes
@@ -109,8 +113,8 @@ coord conductor diagnose --runtime codex --input report.json --json # read-only 
 coord conductor diagnose --runtime claude --handoff # diagnose the board; send repair advice if needed
 coord conductor pause --for 2h --note "…"      # no model wakes; resume ends it
 coord conductor escalate "…"                   # put something in front of the owner on the board for a day
-coord outage start claude --note "weekly limit" # every Claude agent down until the weekly reset (--until to override)
-coord outage end claude
+coord outage start claude [--for USER] --note "weekly limit" # Claude agents down until reset (--for scopes to one user)
+coord outage end claude [--for USER]
 coord token status     # app mode on or off and why; each cached app token's expiry and permissions
 coord token exec -- gh pr list   # run a command with an app token in its environment only
 ```

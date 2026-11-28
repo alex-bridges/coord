@@ -295,7 +295,51 @@ when there is real work (messages to `conductor@*`, red CI, train holds, offline
    repository matches. When reusing a checkout, any identifiable GitHub fetch or push URL for
    `origin` must point to the requested repository. Check status with `coord conductor status`.
 
-## 9. Using `coord` on a public vs. private repository
+## 9. Multi-human teams
+
+`coord` defaults to a single-maintainer setup (`owner_login` = the repo owner, bot-only review
+threads, global outages). When two or more humans run agents in one repository:
+
+1. **List every maintainer in `.coord/config.json`:**
+   ```json
+   {
+     "owner_logins": ["alice", "bob"],
+     "count_human_review_threads": true,
+     "accept_github_approvals": true,
+     "disallow_self_approve": true
+   }
+   ```
+   - `owner_logins`: all human logins whose `coord train approve`, `coord train review`,
+     conductor controls, and handoff/mailbox posts are trusted (merged with `owner_login`).
+   - `count_human_review_threads`: counts unresolved inline review threads started by a human
+     reviewer (other than the PR author) as `unansweredFindings` until another human replies or
+     the thread is resolved.
+   - `accept_github_approvals`: accepts a native GitHub `APPROVED` review at the PR's exact head
+     from a login in `owner_logins` (merged with `owner_login`) as satisfying the train's review
+     gate. Native `CHANGES_REQUESTED` reviews from trusted maintainers or `OWNER`/`MEMBER`/
+     `COLLABORATOR` reviewers always hold the PR (`changes-requested`) until dismissed or
+     superseded.
+   - `disallow_self_approve`: prevents a PR author from self-approving or self-attesting their own
+     PR via GitHub reviews, `coord train approve`, or `coord train review`.
+
+2. **Attribute work and scope outages per developer:**
+   - Set `COORD_USER=<github-login>` in each developer's shell profile or agent environment so
+     claims, releases, messages, and train adds record `"human"` without extra API calls.
+   - Scope personal subscription outages with `--for`:
+     ```sh
+     coord outage start claude --for alice --note "Alice weekly limit"
+     coord outage end claude --for alice
+     ```
+     Per-user outages pause only that user's claims and leave teammates and the shared conductor
+     unaffected.
+   - Filter noisy boards locally with `coord board --mine`, `--owner <login>`, or `--path <dir>`.
+
+3. **Keep personal `gh` auth on developer laptops:**
+   - Each developer authenticates with their own `gh auth login` (spending their own 5,000/hr
+     quota). Do **not** distribute a GitHub App private key to developer machines; reserve GitHub
+     App mode for shared CI / conductor hosts.
+
+## 10. Using `coord` on a public vs. private repository
 
 `coord` was designed primarily for private repositories where everyone who can comment is a
 collaborator, and it also enforces boundaries if used on a **public** repository:

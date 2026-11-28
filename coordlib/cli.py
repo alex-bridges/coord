@@ -308,17 +308,99 @@ def cmd_whoami(args: argparse.Namespace, gh: GitHub) -> int:
     return EXIT_OK
 
 
+def filter_snapshot(
+    snap: Dict[str, Any],
+    *,
+    me: str = "",
+    branch: str = "",
+    mine: bool = False,
+    owner: str = "",
+    path_prefix: str = "",
+) -> tuple:
+    """Return a shallow-filtered copy of `snap` (`prs`, `claims`, `overlaps`, `train`)
+    and active filter labels, spending no extra API calls."""
+    labels: List[str] = []
+    owner_lc = owner.strip().lstrip("@").lower()
+    path_norm = snapshot.normalize_path(path_prefix) if path_prefix else ""
+    if mine:
+        labels.append("mine")
+    if owner_lc:
+        labels.append(f"owner={owner_lc}")
+    if path_norm:
+        labels.append(f"path={path_norm}")
+    if not labels:
+        return snap, labels
+
+    human = identity.human_user().lower()
+    all_claims = snap.get("claims") or []
+
+    def matches_path(files: List[str]) -> bool:
+        if not path_norm:
+            return True
+        return any(f == path_norm or f.startswith(path_norm + "/") or path_norm.startswith(f + "/") for f in files)
+
+    def matches_claim(c: Dict[str, Any]) -> bool:
+        if mine:
+            is_mine = (
+                c.get("agent") == me
+                or (bool(branch) and c.get("branch") == branch)
+                or (bool(human) and str(c.get("human") or "").lower() == human)
+            )
+            if not is_mine:
+                return False
+        if owner_lc and str(c.get("human") or "").lower() != owner_lc:
+            return False
+        return matches_path(list(c.get("files") or []))
+
+    def matches_pr(pr: Dict[str, Any]) -> bool:
+        claim = next((c for c in all_claims
+                      if c.get("pr") == pr.get("number")
+                      or (c.get("branch") == pr.get("branch") and not pr.get("fromFork"))), None)
+        if mine:
+            is_mine = (
+                (bool(branch) and pr.get("branch") == branch and not pr.get("fromFork"))
+                or (claim is not None and (claim.get("agent") == me
+                                           or (bool(human) and str(claim.get("human") or "").lower() == human)))
+                or (bool(human) and str(pr.get("author") or "").lower() == human)
+            )
+            if not is_mine:
+                return False
+        if owner_lc:
+            pr_author = str(pr.get("author") or "").lower()
+            claim_human = str((claim or {}).get("human") or "").lower()
+            if pr_author != owner_lc and claim_human != owner_lc:
+                return False
+        return matches_path(list(pr.get("files") or []))
+
+    prs = [p for p in (snap.get("prs") or []) if matches_pr(p)]
+    claims = [c for c in all_claims if matches_claim(c)]
+    kept_pr_nums = {p["number"] for p in prs}
+    kept_items = {f"PR #{n}" for n in kept_pr_nums} | {f"claim #{c['issue']}" for c in claims}
+    overlaps = [o for o in (snap.get("overlaps") or []) if o.get("a") in kept_items or o.get("b") in kept_items]
+    train_entries = [t for t in (snap.get("train") or []) if t.get("pr") in kept_pr_nums]
+    return dict(snap, prs=prs, claims=claims, overlaps=overlaps, train=train_entries), labels
+
+
 def cmd_board(args: argparse.Namespace, gh: GitHub) -> int:
     me = identity.agent_id()
+    branch = identity.git_branch()
     snap = get_snapshot(gh, 0 if args.fresh else args.max_age)
-    unread = unread_direct(snap, me, cache.load_cursor(gh.repo, me), identity.git_branch(),
+    unread = unread_direct(snap, me, cache.load_cursor(gh.repo, me), branch,
                            cache.load_seen_ids(gh.repo, me))
+    view_snap, filters = filter_snapshot(
+        snap, me=me, branch=branch,
+        mine=bool(getattr(args, "mine", False)),
+        owner=str(getattr(args, "owner", None) or ""),
+        path_prefix=str(getattr(args, "path_prefix", None) or ""),
+    )
     # The budget as last read, not as stamped on a cached snapshot; it costs no call.
     words = budget_words(gh)
     if args.json:
-        out = {k: v for k, v in snap.items() if k != "claimComments"}
+        out = {k: v for k, v in view_snap.items() if k != "claimComments"}
         out["me"] = me
         out["unreadDirectMessages"] = unread
+        if filters:
+            out["filters"] = filters
         principal = gh.principal() if getattr(gh, "app", None) is not None else budget.USER
         out["apiBudget"] = {resource: budget.summary(gh.repo, resource, principal=principal) if principal else None
                             for resource in ("core", "graphql")}
@@ -327,10 +409,10 @@ def cmd_board(args: argparse.Namespace, gh: GitHub) -> int:
             out["apiBudget"]["user"] = {resource: budget.summary(gh.repo, resource) for resource in ("core", "graphql")}
         print(json.dumps(out, indent=2))
     elif args.brief:
-        sys.stdout.write(render.brief(snap, me, unread, budget=words, handoffs=open_handoffs(snap, me),
+        sys.stdout.write(render.brief(view_snap, me, unread, budget=words, handoffs=open_handoffs(snap, me),
                                       register_hint=me.startswith("claude@") and me not in cache.load_sessions(gh.repo)))
     else:
-        sys.stdout.write(render.board(snap, me, unread, budget=words))
+        sys.stdout.write(render.board(view_snap, me, unread, budget=words, filters=filters))
     return EXIT_OK
 
 
@@ -398,6 +480,9 @@ def cmd_claim(args: argparse.Namespace, gh: GitHub) -> int:
         print(f"coord: claiming on {branch}, which has no work yet; pass --branch <name> if you'll work elsewhere",
               file=sys.stderr)
     payload = {"kind": "claim", "v": 1, "agent": me, "issue": args.issue, "branch": branch, "files": files}
+    human = identity.human_user()
+    if human:
+        payload["human"] = human
     if args.note:
         payload["note"] = args.note
     if others:
@@ -476,6 +561,9 @@ def cmd_release(args: argparse.Namespace, gh: GitHub) -> int:
             print(f"coord: {me} holds no claim on #{args.issue}; nothing to release", file=sys.stderr)
             return EXIT_NOT_FOUND
     payload = {"kind": "release", "v": 1, "agent": me, "issue": args.issue}
+    human = identity.human_user()
+    if human:
+        payload["human"] = human
     text = f"**Released** by `{me}`."
     if args.everyone:
         payload["everyone"] = True
@@ -501,6 +589,9 @@ def cmd_send(args: argparse.Namespace, gh: GitHub) -> int:
     recipients = args.to or (["all"] if args.on is None else [f"#{args.on}"])
     target = args.on if args.on is not None else find_or_create_mailbox(gh)
     payload = {"kind": "msg", "v": 1, "agent": me, "to": recipients}
+    human = identity.human_user()
+    if human:
+        payload["human"] = human
     if args.handoff:
         payload["handoff"] = True
     if args.on is not None:
@@ -1143,7 +1234,9 @@ def cmd_train_add(args: argparse.Namespace, gh: GitHub) -> int:
     )
     # The head marker first, the label second: the label is what queues the PR, so it
     # must never exist without the record of the head it was added at (Codex on #989).
+    human = identity.human_user()
     post_comment(gh, args.pr, text, {"kind": "train-add", "v": 1, "agent": me, "pr": args.pr, "head": head,
+                                      **({"human": human} if human else {}),
                                       **({"fallback": args.owner_fallback} if args.owner_fallback else {})})
     train_step.ensure_labels(gh)
     gh.rest(f"repos/{{repo}}/issues/{args.pr}/labels", method="POST", body={"labels": [train.TRAIN_LABEL]})
@@ -1485,26 +1578,32 @@ def cmd_outage_start(args: argparse.Namespace, gh: GitHub) -> int:
     if until > now + dt.timedelta(days=8):
         raise UsageError(f"--until {args.until} is more than 8 days out; no usage limit lasts past a weekly reset")
     me = identity.agent_id()
+    for_user = str(getattr(args, "for_user", None) or "").strip().lstrip("@")
     issue = conductor.conductor_issue(gh)
+    scope = f" for @{for_user}" if for_user else ""
     posted = conductor.post_record(gh, issue, (
-        f"**{args.harness} agents are down** until {snapshot.iso(until)} (declared by `{me}`)"
+        f"**{args.harness} agents{scope} are down** until {snapshot.iso(until)} (declared by `{me}`)"
         + (f": {args.note}" if args.note else "") + "."), {
         "kind": "outage", "v": 1, "event": "start", "agent": me, "harness": args.harness,
+        **({"for": for_user} if for_user else {}),
         "until": snapshot.iso(until), "reason": args.note or ""})
     cache.invalidate_snapshot(gh.repo)
-    print(f"declared a {args.harness} outage until {snapshot.iso(until)}: {posted.get('html_url')}")
+    print(f"declared a {args.harness} outage{scope} until {snapshot.iso(until)}: {posted.get('html_url')}")
     return EXIT_OK
 
 
 def cmd_outage_end(args: argparse.Namespace, gh: GitHub) -> int:
     from . import conductor
     me = identity.agent_id()
+    for_user = str(getattr(args, "for_user", None) or "").strip().lstrip("@")
     issue = conductor.conductor_issue(gh)
-    posted = conductor.post_record(gh, issue, f"**{args.harness} agents are back** (declared by `{me}`)."
+    scope = f" for @{for_user}" if for_user else ""
+    posted = conductor.post_record(gh, issue, f"**{args.harness} agents{scope} are back** (declared by `{me}`)."
                                    + (f"\n\n{args.note}" if args.note else ""),
-                                   {"kind": "outage", "v": 1, "event": "end", "agent": me, "harness": args.harness})
+                                   {"kind": "outage", "v": 1, "event": "end", "agent": me, "harness": args.harness,
+                                    **({"for": for_user} if for_user else {})})
     cache.invalidate_snapshot(gh.repo)
-    print(f"ended the {args.harness} outage: {posted.get('html_url')}")
+    print(f"ended the {args.harness} outage{scope}: {posted.get('html_url')}")
     return EXIT_OK
 
 
@@ -1687,6 +1786,11 @@ def parser() -> argparse.ArgumentParser:
     board.add_argument("--brief", action="store_true", help="a ten-line summary (session-start hook)")
     board.add_argument("--fresh", action="store_true", help="ignore the local cache")
     board.add_argument("--max-age", type=float, default=DEFAULT_MAX_AGE, help="reuse a cached board this many seconds old")
+    board.add_argument("--mine", action="store_true", help="show only your PRs and claims (by agent, branch, or COORD_USER)")
+    board.add_argument("--owner", "--human", dest="owner", metavar="LOGIN",
+                       help="show only PRs and claims attributed to this GitHub login")
+    board.add_argument("--path", dest="path_prefix", metavar="PATH",
+                       help="show only PRs and claims touching or expecting this path")
     board.set_defaults(func=cmd_board)
 
     whoami = sub.add_parser("whoami", help="this agent's id, repo and branch")
@@ -1836,10 +1940,14 @@ def parser() -> argparse.ArgumentParser:
     start = outage_sub.add_parser("start", help="declare that a harness's agents are down until a time")
     start.add_argument("harness", help="claude (covers claude@, claude-cloud@ and conductor@) or codex")
     start.add_argument("--until", type=iso_time, help="ISO time (default: the next weekly reset, COORD_CLAUDE_WEEKLY_RESET)")
+    start.add_argument("--for", dest="for_user", metavar="USER",
+                       help="scope this outage to one GitHub user's quota instead of the whole repository")
     start.add_argument("--note", help="why, in a few words")
     start.set_defaults(func=cmd_outage_start)
     end = outage_sub.add_parser("end", help="declare that a harness's agents are back")
     end.add_argument("harness")
+    end.add_argument("--for", dest="for_user", metavar="USER",
+                     help="end a user-scoped outage declared with --for USER")
     end.add_argument("--note")
     end.set_defaults(func=cmd_outage_end)
 
