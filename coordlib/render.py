@@ -163,9 +163,20 @@ def conductor_lines(snapshot: Dict[str, Any], now: dt.datetime) -> List[str]:
         if reviewer:
             state = "on" if reviewer.get("appAvailable") else f"off (app not available on {host.get('host') or host['agent']})"
             words += f" · reviewer {state}, {reviewer['waiting']} waiting"
+        checkout = host.get("checkout")
+        if checkout:
+            behind = checkout.get("behind")
+            words += f" · checkout {checkout['sha'][:9] or '?'}" + (
+                f", {behind} behind main" if behind else ", at main" if behind == 0 else "")
+            if checkout.get("updatedAt"):
+                words += f", updated {ago(checkout['updatedAt'], now)} ago"
         if wake.get("at"):
             words += f" · last wake {ago(wake['at'], now)} ago" + (f": {_clip(wake.get('summary') or '', 60)}" if wake.get("summary") else "")
         lines.append(words)
+        if checkout and checkout.get("failure"):
+            since = checkout.get("failingSince")
+            lines.append("    CHECKOUT NOT UPDATING" + (f" for {ago(since, now)}" if since else "")
+                         + f": {_clip(checkout['failure'], 140)}")
     if info.get("pause"):
         pause = info["pause"]
         lines.append(f"  PAUSED until {pause['until']} by {pause['agent']}" + (f": {_clip(pause['note'], 80)}" if pause.get("note") else ""))

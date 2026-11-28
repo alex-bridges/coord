@@ -660,6 +660,12 @@ class WatcherTests(unittest.TestCase):
                     git_calls.append(args)
                     if args == remote_head:
                         return 0, "ref: refs/heads/trunk\tHEAD\n" + "a" * 40 + "\tHEAD\n"
+                    if args == ["rev-parse", "--verify", "HEAD"]:
+                        return 0, "a" * 40 + "\n"
+                    if args == ["rev-parse", "--verify", tracker]:
+                        return 0, "b" * 40 + "\n"
+                    if args == ["rev-list", "--count", f"{'a' * 40}..{'b' * 40}"]:
+                        return 0, "1\n"
                     if args[0] == "symbolic-ref" or (args[0] == "fetch" and budget_left > 0):
                         return 1, ""
                     return 0, ""

@@ -60,6 +60,9 @@ RUNNER_OFFLINE_AFTER = dt.timedelta(minutes=10)
 REMIND_AFTER = dt.timedelta(hours=24)
 BEAT_DURING_RUN = dt.timedelta(minutes=5)
 MAX_ATTEMPTS = 3
+# A checkout that has not managed to update for this long goes to the owner (#1406): it
+# ran four-day-old watcher code once, with only a log line nobody read.
+CHECKOUT_STUCK_AFTER = dt.timedelta(hours=24)
 HANDLED_KEEP = dt.timedelta(days=14)
 # Steady-state reads are capped; messages already seen stay in pendingInbox until handled.
 # A new leader reads from the adopted delivery cursor once to recover the old host's backlog.
@@ -1179,17 +1182,45 @@ class Watcher:
             self.review_step(windows, down, pause, wake, extra,
                              "the user's API budget is under the hard floor (leadership unknown)", user_ok=False)
         if github_ok and can_write:
+            # Update the checkout after wake() and review_step() so a tick runs with one
+            # checkout and configuration throughout, then include the outcome in the beat.
+            if slow and self.config.update_checkout:
+                ran = (self.state.get("checkout") or {}).get("sha")
+                self.update_checkout()
+                now_at = (self.state.get("checkout") or {}).get("sha")
+                if now_at and now_at != ran:
+                    # The next tick runs other code (this update, or a hand fast-forward after a
+                    # stall): read back the review requests of the last FRESH hours from GitHub and
+                    # settle them against the app's posted answers, as a new leader does (#1406).
+                    # No SHA before counts too: the first tick on this code, upgraded from a
+                    # version that kept no checkout record, may have missed requests as well.
+                    self.state["reviewRescan"] = True
+            stuck = self.state.get("checkout") or {}
+            failing = _time(stuck.get("failingSince"))
+            if self.config.update_checkout and failing is not None and self.now - failing >= CHECKOUT_STUCK_AFTER:
+                branch_name = config.get("default_branch") or "default branch"
+                self.escalate_once("checkout-stuck",
+                                   f"The conductor's checkout {self.config.home} on {self.config.host} has not updated "
+                                   f"since {stuck.get('updatedAt') or 'it was installed'} (failing since "
+                                   f"{stuck['failingSince']}): {stuck.get('failure')}. It is at "
+                                   f"{str(stuck.get('sha') or '?')[:9]}, "
+                                   f"{stuck.get('behind') if stuck.get('behind') is not None else '?'} commits behind "
+                                   f"origin/{branch_name}, so the watcher and the reviewer run old code. "
+                                   "Nothing was cleaned or reset; fix the checkout by hand.")
+            extra["checkout"] = self.state.get("checkout") if self.config.update_checkout else None
             try:
                 runs = self.state.get("reviewRuns") or []
                 extra["reviewRuns"] = [r for r in runs if (_time(r) or self.now) > self.now - dt.timedelta(days=1)] or None
                 self.beat(leader, extra)
             except GitHubError as error:
                 self.say(f"heartbeat failed: {_clip(str(error), 120)}")
-
-        # Use one checkout and configuration throughout a tick. The scheduler starts
-        # a fresh process for the next tick, which picks up any newly checked-out controls.
-        if slow and self.config.update_checkout:
+        elif slow and self.config.update_checkout:
+            # Keep self-updating even when GitHub reads/writes are blocked (e.g. API budget 0).
+            ran = (self.state.get("checkout") or {}).get("sha")
             self.update_checkout()
+            now_at = (self.state.get("checkout") or {}).get("sha")
+            if now_at and now_at != ran:
+                self.state["reviewRescan"] = True
 
     def default_app_gh(self) -> Optional[GitHub]:
         """A GitHub on the reviewer app (config `reviewer_bot_login`) for posting reviews, or None when app mode is
@@ -1445,20 +1476,90 @@ class Watcher:
 
     def update_checkout(self) -> None:
         """Keep the conductor's checkout at origin/<default branch>, so the watcher and its agent
-        definition are what was reviewed. Only a clean, detached checkout is moved: a
-        branch or a local edit is someone's work, and is left alone and reported."""
-        code, dirty = self.git(["status", "--porcelain"])
+        definition are what was reviewed. Only a detached checkout without tracked edits is
+        moved: a branch or a local edit is someone's work, and is left alone and reported.
+        Untracked files do not block it, unless the update would overwrite one: then it stops
+        and says which, and never cleans or deletes anything. The outcome is kept in
+        state["checkout"] (SHA, lag behind default branch, last successful update, why it is
+        failing and since when) for the heartbeat, the board and the one-day escalation."""
+        record = self.state.setdefault("checkout", {})
+        code, dirty = self.git(["status", "--porcelain", "--untracked-files=no"])
+        blocked = ("could not read the checkout's git status; not updating it" if code != 0
+                   else "checkout has local changes to tracked files; not updating it" if dirty.strip()
+                   else "checkout is on a branch; not updating it (it should be detached at origin/<default branch>)"
+                   if self.git(["symbolic-ref", "-q", "HEAD"])[0] == 0 else "")
+        branch = config.get("default_branch")
+        if not branch:
+            status, refs = self.git(["ls-remote", "--symref", "origin", "HEAD"])
+            found = re.search(r"^ref: refs/heads/([^\t\n]+)\tHEAD$", refs, re.MULTILINE)
+            if status == 0 and found is not None:
+                branch = found.group(1)
+            elif not blocked:
+                blocked = "could not discover the default branch from origin; checkout update deferred"
+        if branch and ("\x00" in branch or self.git(["check-ref-format", "--branch", branch])[0] != 0):
+            if not blocked:
+                blocked = "invalid default branch; checkout update deferred"
+            branch = None
+        tracking = f"refs/remotes/origin/{branch}" if branch else ""
+        fetched = bool(branch) and self.git(["fetch", "-q", "origin", f"+refs/heads/{branch}:{tracking}"])[0] == 0
+        head = self.git(["rev-parse", "--verify", "HEAD"])[1].strip()
+        target = self.git(["rev-parse", "--verify", tracking])[1].strip() if fetched else ""
+        behind: Optional[int] = None
+        if head and target and head != target:
+            count = self.git(["rev-list", "--count", f"{head}..{target}"])
+            behind = int(count[1].strip()) if count[0] == 0 and count[1].strip().isdigit() else None
+        elif head and target:
+            behind = 0
+        if not blocked and branch and not fetched:
+            blocked = f"could not fetch {branch} from origin; checkout update deferred"
+        if not blocked and not head:
+            blocked = "could not read the checkout's HEAD"
+        if not blocked and head != target:
+            collisions = self.collisions(head, target)
+            if collisions:
+                blocked = ("the update would overwrite untracked files in the checkout: "
+                           + ", ".join(collisions[:5]) + (f" and {len(collisions) - 5} more" if len(collisions) > 5 else "")
+                           + "; not updating it (move or delete them by hand)")
+            elif self.git(["checkout", "-q", "--detach", tracking])[0] != 0:
+                blocked = "could not check out the fetched revision; checkout update deferred"
+            else:
+                head, behind = target, 0
+        record.update(sha=head or None, behind=behind, checkedAt=iso(self.now))
+        if blocked:
+            self.say(blocked)
+            record["failure"] = blocked
+            record.setdefault("failingSince", iso(self.now))
+            return
+        record["updatedAt"] = iso(self.now)
+        record.pop("failure", None)
+        record.pop("failingSince", None)
+
+    def collisions(self, head: str, target: str) -> List[str]:
+        """Untracked or ignored paths in the checkout that moving from `head` to `target`
+        would overwrite: a path target adds, or a file or directory in the way of one."""
+        # -z everywhere: NUL-separated and never quoted. Git's default core.quotePath writes a
+        # non-ASCII name as "caf\303\251", and quoted names never matched the incoming ones,
+        # so an ignored directory in the way of a new file was deleted by the checkout.
+        code, incoming = self.git(["diff", "-z", "--name-only", "--no-renames", "--diff-filter=A", head, target])
         if code != 0:
-            return
-        if dirty.strip():
-            self.say("checkout has local changes; not updating it")
-            return
-        if self.git(["symbolic-ref", "-q", "HEAD"])[0] == 0:
-            self.say("checkout is on a branch; not updating it (it should be detached at origin/<default branch>)")
-            return
-        error = refresh_checkout(self.git, config.get("default_branch"))
-        if error:
-            self.say(error)
+            return ["(could not list the incoming paths)"]
+        added = [p for p in incoming.split("\0") if p]
+        if not added:
+            return []
+        local: List[str] = []
+        for args in (["ls-files", "-z", "--others", "--exclude-standard"],
+                     ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"]):
+            code, out = self.git(args)
+            if code != 0:
+                return ["(could not list the untracked files)"]
+            local += [p.rstrip("/") for p in out.split("\0") if p]
+        # Compared without case: macOS/Windows have case-insensitive file systems where an
+        # incoming `Y.o` overwrites an ignored `y.o`, and Git guards only untracked files,
+        # not ignored ones. On a case-sensitive file system this can block on a path that
+        # would not collide, which is the safe side.
+        folded = [a.casefold() for a in added]
+        return sorted({u for u in local for a in folded
+                       if (f := u.casefold()) == a or a.startswith(f + "/") or f.startswith(a + "/")})
 
 
 def refresh_checkout(git: Callable[[List[str]], Tuple[int, str]], branch: Optional[str]) -> str:

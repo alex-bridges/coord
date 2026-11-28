@@ -67,6 +67,22 @@ def _reviewer(value: Any) -> Optional[Dict[str, Any]]:
     return {"waiting": waiting, "appAvailable": value.get("appAvailable") is True}
 
 
+def _checkout(value: Any) -> Optional[Dict[str, Any]]:
+    """A beat's `checkout` (conductor.py `update_checkout`, #1406): the watcher's SHA, its lag
+    behind the default branch, the last successful update and, while it fails, why and since when.
+    None when absent or malformed."""
+    if not isinstance(value, dict):
+        return None
+    sha = _text(value.get("sha"))
+    if not sha and not _text(value.get("failure")):
+        return None
+    behind = _number(value.get("behind"))
+    return {"sha": sha, "behind": behind if behind is None or behind >= 0 else None,
+            "updatedAt": value["updatedAt"] if _time(value.get("updatedAt")) else None,
+            "failure": _text(value.get("failure")),
+            "failingSince": value["failingSince"] if _time(value.get("failingSince")) else None}
+
+
 def _owner_records(comments: Iterable[Dict[str, Any]], repo: str) -> List[Dict[str, Any]]:
     """Conductor controls are owner-authored; a marker's agent field is self-declared."""
     owner = (train.owner_login(repo) or "").lower()
@@ -110,6 +126,7 @@ def hosts(comments: Iterable[Dict[str, Any]], now: dt.datetime, repo: str,
                            and (run := _time(r)) is not None
                            and dt.timedelta(0) <= now - run < dt.timedelta(days=1)][:100],
             "reviewer": _reviewer(payload.get("reviewer")),
+            "checkout": _checkout(payload.get("checkout")),
         })
     return out
 
