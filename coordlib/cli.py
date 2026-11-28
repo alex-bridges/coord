@@ -1067,6 +1067,58 @@ def cmd_ci(args: argparse.Namespace, gh: GitHub) -> int:
     return EXIT_OK
 
 
+# A push reaches `git ls-remote` before GitHub's PR head (GraphQL and REST) catches up; `train
+# add` run seconds after a push read the pre-push head, printed "ready now", and the train
+# then dropped the PR for a head move (#1734). It re-reads GitHub's head at most this many times
+# (one REST read each), this many seconds apart, before refusing.
+HEAD_PROPAGATION_READS = 2
+HEAD_PROPAGATION_WAIT = 5.0
+
+
+def github_pr_head(gh: GitHub, number: int) -> str:
+    pr = gh.rest(f"repos/{{repo}}/pulls/{number}") or {}
+    return str((pr.get("head") or {}).get("sha") or "").lower()
+
+
+def confirmed_add_head(args: argparse.Namespace, gh: GitHub, pr: Dict[str, Any]) -> Optional[str]:
+    """The head `train add` records: GitHub's head for the PR once it equals the head the
+    caller expects, which is `--head` when given and otherwise the branch's head on `origin`
+    (`git ls-remote`). While they differ, GitHub's head is re-read up to
+    HEAD_PROPAGATION_READS times; None, after saying why, when they still differ. When the
+    expected head cannot be read (no `origin` for this repository, or no such branch on it),
+    the board's head is used and the output says the comparison was skipped."""
+    github = str(pr.get("head") or "").lower()
+    given_head = getattr(args, "head", None)
+    if given_head:
+        expected, source = given_head, "--head"
+    else:
+        origin = identity.origin_repo()
+        expected = identity.remote_branch_head(pr["branch"]) if origin == gh.repo.lower() else None
+        source = "remote"
+        if expected is None:
+            why = (f"this checkout's origin is not {gh.repo}" if origin != gh.repo.lower()
+                   else f"git ls-remote found no branch {pr['branch']} on origin, or could not read origin")
+            print(f"coord: not comparing #{args.pr}'s head with git ls-remote ({why}); "
+                  f"recording GitHub's head {github[:9]}", file=sys.stderr)
+            return github or None
+    reads = 0
+    while github != expected and reads < HEAD_PROPAGATION_READS:
+        time.sleep(HEAD_PROPAGATION_WAIT)
+        github = github_pr_head(gh, args.pr)
+        reads += 1
+        if source == "remote":
+            expected = identity.remote_branch_head(pr["branch"]) or expected
+    if github == expected:
+        return github
+    if source == "--head":
+        print(f"coord: #{args.pr} is at {github or 'an unknown head'} on GitHub, not --head {expected}; "
+              "nothing was added. Re-run train add once GitHub shows the head you pushed.", file=sys.stderr)
+    else:
+        print(f"coord: head still propagating: GitHub {github or 'unknown'}, remote {expected}; "
+              "re-run train add. Nothing was added.", file=sys.stderr)
+    return None
+
+
 def cmd_train_add(args: argparse.Namespace, gh: GitHub) -> int:
     me = identity.agent_id()
     snap = get_snapshot(gh, 0)
@@ -1079,16 +1131,19 @@ def cmd_train_add(args: argparse.Namespace, gh: GitHub) -> int:
     if verdict == train.DROP:
         print(f"coord: #{args.pr} cannot join the train: {reason}", file=sys.stderr)
         return EXIT_CONFLICT
+    head = confirmed_add_head(args, gh, pr)
+    if head is None:
+        return EXIT_CONFLICT
     needs_label, approved_label = train.needs_owner_label(), train.owner_approved_label()
     text = (
-        f"**Added to the merge train** by `{me}` at head `{pr['head'][:9]}`"
+        f"**Added to the merge train** by `{me}` at head `{head[:9]}`"
         + (f" ({args.note})" if args.note else "") + ".\n\n"
         f"Adding asserts this PR is not an owner-only carve-out; those carry `{needs_label}` until "
         f"the owner adds `{approved_label}`. A new push after this point takes the PR out of the train."
     )
     # The head marker first, the label second: the label is what queues the PR, so it
     # must never exist without the record of the head it was added at (Codex on #989).
-    post_comment(gh, args.pr, text, {"kind": "train-add", "v": 1, "agent": me, "pr": args.pr, "head": pr["head"],
+    post_comment(gh, args.pr, text, {"kind": "train-add", "v": 1, "agent": me, "pr": args.pr, "head": head,
                                       **({"fallback": args.owner_fallback} if args.owner_fallback else {})})
     train_step.ensure_labels(gh)
     gh.rest(f"repos/{{repo}}/issues/{args.pr}/labels", method="POST", body={"labels": [train.TRAIN_LABEL]})
@@ -1099,8 +1154,15 @@ def cmd_train_add(args: argparse.Namespace, gh: GitHub) -> int:
         raise
     except GitHubError:
         pass  # the workflow runs on its own schedule too; before it reaches main it cannot be dispatched
-    state = "ready now" if verdict == train.READY else f"held until: {reason}"
-    print(f"added #{args.pr} at {pr['head'][:9]} to the merge train; {state}")
+    if head != str(pr.get("head") or "").lower():
+        # The board was read before GitHub caught up: its review and CI state are the old head's.
+        state = (f"readiness not judged: the board read the earlier head {str(pr.get('head'))[:9]}, "
+                 "so the train decides on its next step")
+    elif verdict == train.READY:
+        state = "ready now"
+    else:
+        state = f"held until: {reason}"
+    print(f"added #{args.pr} at {head[:9]} to the merge train; {state}")
     return EXIT_OK
 
 
@@ -1726,6 +1788,8 @@ def parser() -> argparse.ArgumentParser:
     add = train_sub.add_parser("add", help="queue a PR; asserts it is not a carve-out")
     add.add_argument("pr", type=positive_number)
     add.add_argument("--note")
+    add.add_argument("--head", type=head_sha, metavar="SHA",
+                     help="the full 40-character SHA you pushed; refused unless GitHub shows it as the PR's head")
     add.add_argument("--owner-fallback", help="the agent that hears the train's held/removed notices when you "
                      "have stopped (your dispatching lead)")
     add.set_defaults(func=cmd_train_add)
