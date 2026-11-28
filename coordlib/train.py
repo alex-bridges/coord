@@ -127,18 +127,45 @@ def final_jobs() -> Tuple[str, ...]:
     return tuple(job for job in (verdict_job(), wake_job()) if job)
 
 
+def owner_logins(repo: Optional[str] = None) -> Tuple[str, ...]:
+    """Human logins whose attestations and conductor controls count: config `owner_logins`
+    plus `owner_login` (excluding bots/invalid values), else the repository's owner."""
+    raw: List[str] = []
+    configured_many = config.get("owner_logins") or []
+    if isinstance(configured_many, list):
+        raw.extend(configured_many)
+    configured_one = config.get("owner_login")
+    if isinstance(configured_one, str) and configured_one.strip():
+        raw.append(configured_one)
+    seen = set()
+    out: List[str] = []
+    for item in raw:
+        login = str(item or "").strip().lstrip("@")
+        if not login or login.lower().endswith("[bot]") or any(ch.isspace() or ch == "/" for ch in login):
+            continue
+        key = login.lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(login)
+    if out:
+        return tuple(out)
+    fallback = repo.split("/", 1)[0].strip() if repo else ""
+    return (fallback,) if fallback else ()
+
+
 def owner_login(repo: Optional[str] = None) -> Optional[str]:
-    """The login that approves carve-outs: config `owner_login`, else the repo's owner."""
-    return config.get("owner_login") or (repo.split("/", 1)[0] if repo else None)
+    """Primary human login: first of `owner_logins(repo)`, or None."""
+    logins = owner_logins(repo)
+    return logins[0] if logins else None
 
 
 def owner_mention(repo: Optional[str] = None) -> str:
-    """What a notice @-mentions to reach the owner; "" when there is nobody to mention."""
+    """What a notice @-mentions to reach the owners; "" when there is nobody to mention."""
     mention = config.get("owner_mention")
     if mention:
         return mention
-    login = owner_login(repo)
-    return "@" + login if login else ""
+    logins = owner_logins(repo)
+    return " ".join("@" + login for login in logins) if logins else ""
 
 
 def owner_only_paths() -> Tuple[str, ...]:
@@ -210,12 +237,13 @@ HOLD_NEEDS_OWNER = "needs-owner"
 HOLD_NEEDS_ALEX = HOLD_NEEDS_OWNER  # compatibility alias
 HOLD_NO_REVIEW = "no-review"  # neither a Codex 👍 nor a recorded clean review at the head (Codex re-reviewing or not)
 HOLD_UNANSWERED_FINDINGS = "unanswered-findings"
+HOLD_CHANGES_REQUESTED = "changes-requested"
 HOLD_CI_RED = "ci-red"
 HOLD_HEAD_MOVED = "head-moved"  # the step's own checks, not eligibility: the head moved under a batch
 HOLD_CONFLICT = "conflict"      # the step's own checks: `git merge-tree` found a conflict
 HOLD_MERGE_CHECK = "merge-check"  # GitHub reports a conflict; the checkout must verify it
 HOLD_CLASSES = (HOLD_DRAFT, HOLD_PARTIAL_DATA, HOLD_NEEDS_OWNER, HOLD_NO_REVIEW, HOLD_UNANSWERED_FINDINGS,
-                HOLD_CI_RED, HOLD_HEAD_MOVED, HOLD_CONFLICT, HOLD_MERGE_CHECK)
+                HOLD_CHANGES_REQUESTED, HOLD_CI_RED, HOLD_HEAD_MOVED, HOLD_CONFLICT, HOLD_MERGE_CHECK)
 # Holds only the owner can clear: an approval of the head, or (the train never merges a
 # PR it cannot read whole) a hand merge. Their notice @-mentions the owner, so it reaches
 # GitHub notifications even when no agent is running.
@@ -237,6 +265,8 @@ HOLD_ACTIONS = {
                      "--note \"…\"`."),
     HOLD_UNANSWERED_FINDINGS: ("Answer every finding on the PR. If answering means a push, add the new head "
                                "again with `coord train add {pr}` once it is reviewed."),
+    HOLD_CHANGES_REQUESTED: ("Address the requested changes and ask the reviewer to approve or dismiss their "
+                             "review. If addressing means a push, add the new head again with `coord train add {pr}`."),
     HOLD_CI_RED: ("Fix the failing checks, or re-run them if they flaked. A fix is a new push: add the new head "
                   "again with `coord train add {pr}` once it is reviewed."),
     HOLD_HEAD_MOVED: ("The train takes it out at its next step. Add the new head again with "
@@ -290,13 +320,23 @@ def assess(pr: Dict[str, Any], head_at_add: Optional[str] = None,
     if touched and not workflow_token:
         return DROP, "", (f"it changes {touched[0]}: the Actions token cannot push workflow changes, "
                           "so this PR is merged by hand")
-    approved_at_head = approved_label in labels_on_pr and approved_head == pr.get("head")
+    disallow_self = bool(config.get("disallow_self_approve"))
+    accept_gh = bool(config.get("accept_github_approvals"))
+    pr_author = str(pr.get("author") or "").lower()
+    owner_self = bool(disallow_self and pr_author and str(pr.get("ownerApprovedBy") or "").lower() == pr_author)
+    approved_at_head = approved_label in labels_on_pr and approved_head == pr.get("head") and not owner_self
     if touched and not approved_at_head:
+        if owner_self and approved_head == pr.get("head"):
+            return HOLD, HOLD_NEEDS_OWNER, (f"PR author @{pr.get('author')} cannot self-approve "
+                                            "(disallow_self_approve is enabled)")
         # CI itself, and the train's own workflow: the app token can merge it, owner decides.
         return HOLD, HOLD_NEEDS_OWNER, (f"it changes {touched[0]}, a workflow file the train merges only at a head "
                                         "the owner approved (`coord train approve`)")
     guarded = [f for f in files if any(f == p or f.startswith(p) for p in owner_only_paths())]
     if guarded and not approved_at_head:
+        if owner_self and approved_head == pr.get("head"):
+            return HOLD, HOLD_NEEDS_OWNER, (f"PR author @{pr.get('author')} cannot self-approve "
+                                            "(disallow_self_approve is enabled)")
         return HOLD, HOLD_NEEDS_OWNER, (f"it changes {guarded[0]}, which governs the unattended conductor; "
                                         "the owner approves its head (`coord train approve`)")
     if pr.get("isDraft"):
@@ -312,15 +352,26 @@ def assess(pr: Dict[str, Any], head_at_add: Optional[str] = None,
         if approved_head != pr.get("head"):
             return HOLD, HOLD_NEEDS_OWNER, (f"{approved_label} does not name the current head {str(pr.get('head'))[:9]}; "
                                             "owner approval covers only the head approved")
+        if owner_self:
+            return HOLD, HOLD_NEEDS_OWNER, (f"PR author @{pr.get('author')} cannot self-approve "
+                                            "(disallow_self_approve is enabled)")
     if pr.get("head") and pr.get("head") in (pr.get("sidechainBlockedHeads") or []):
         # Checked before Codex: its 👍 does not answer another reviewer's P0-P2.
         return HOLD, HOLD_UNANSWERED_FINDINGS, ("a sidechain review requested changes at this head "
                                                 f"{str(pr.get('head'))[:9]}; only a new push answers it")
+    human_reviews = pr.get("humanReviews") or {}
+    blockers = human_reviews.get("changesRequestedBy") or []
+    if blockers:
+        return HOLD, HOLD_CHANGES_REQUESTED, "changes requested by " + ", ".join("@" + u for u in blockers)
     codex = pr.get("codex") or {}
-    # A clean review recorded for this exact head is its review, whether or not Codex is
-    # still looking (Alex, 2026-09-29, #1181: "Yes, clean review suffices"). It releases
-    # only the wait for Codex: findings on the head still hold it, just below.
-    clean_at_head = bool(pr.get("reviewedHead")) and pr.get("reviewedHead") == pr.get("head")
+    # A clean review recorded for this exact head (or trusted GitHub approval when enabled)
+    # is its review, whether or not Codex is still looking (Alex, 2026-09-29, #1181).
+    # It releases only the wait for Codex: findings on the head still hold it, just below.
+    review_self = bool(disallow_self and pr_author and str(pr.get("reviewedBy") or "").lower() == pr_author)
+    recorded_clean = bool(pr.get("reviewedHead")) and pr.get("reviewedHead") == pr.get("head") and not review_self
+    gh_approvers = [u for u in (human_reviews.get("approvedAtHeadBy") or [])
+                    if not (disallow_self and pr_author and u.lower() == pr_author)]
+    clean_at_head = recorded_clean or bool(accept_gh and gh_approvers)
     if codex.get("reviewing") and not clean_at_head:
         return HOLD, HOLD_NO_REVIEW, "Codex is re-reviewing it"
     if pr.get("unansweredFindings"):
@@ -328,14 +379,18 @@ def assess(pr: Dict[str, Any], head_at_add: Optional[str] = None,
         # no 👍) is a different hold from waiting for a first review, so the train posts a
         # new notice for it and the board says so (#1148).
         count = pr["unansweredFindings"]
-        return HOLD, HOLD_UNANSWERED_FINDINGS, (f"{count} unanswered Codex finding" + ("s" if count != 1 else "")
+        noun = "review finding" if config.get("count_human_review_threads") else "Codex finding"
+        return HOLD, HOLD_UNANSWERED_FINDINGS, (f"{count} unanswered {noun}" + ("s" if count != 1 else "")
                                                 + f" on head {str(pr.get('head'))[:9]}")
-    if not codex.get("approved"):
+    if not codex.get("approved") and not clean_at_head:
         # A clean review by any agent counts too (Alex, 2026-09-26), for the one head its
         # record names. No label is needed: labels persist across pushes, the record does
         # not (Codex P1 on #989).
         reviewed = pr.get("reviewedHead")
         head = str(pr.get("head"))[:9]
+        if review_self and reviewed == pr.get("head"):
+            return HOLD, HOLD_NO_REVIEW, (f"PR author @{pr.get('author')} cannot self-attest a clean review "
+                                          "(disallow_self_approve is enabled)")
         if not reviewed:
             return HOLD, HOLD_NO_REVIEW, (f"no Codex 👍 on its current head {head} and no clean review of it recorded "
                                           f"(`coord train review {pr.get('number')} --head <full-reviewed-sha> "

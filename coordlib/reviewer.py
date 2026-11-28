@@ -120,13 +120,14 @@ TRUSTED_ASSOCIATIONS = ("OWNER", "MEMBER", "COLLABORATOR")
 
 def trusted_logins() -> Tuple[str, ...]:
     """Logins whose comments may request a review whatever their association: the configured
-    owner (`owner_login`), else the repository's owner."""
-    owner = config.get("owner_login")
-    if not owner:
-        try:
-            owner = gh_module.detect_repo().split("/", 1)[0]
-        except Exception:
-            owner = ""
+    owners (`owner_logins` / `owner_login`), else the repository's owner."""
+    logins = train.owner_logins()
+    if logins:
+        return logins
+    try:
+        owner = gh_module.detect_repo().split("/", 1)[0]
+    except Exception:
+        owner = ""
     return (str(owner),) if owner else ()
 
 
