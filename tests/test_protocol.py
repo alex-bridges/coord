@@ -154,6 +154,18 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(marker.recipients({"to": "all"}), [])
         self.assertEqual(marker.recipients({"to": ["all", "#1"]}), ["all", "#1"])
 
+    def test_wake_and_turn_fields_validate_types_strictly(self):
+        base = {"v": 1, "kind": "msg", "agent": "a", "to": ["b"]}
+        for good in ({"wake": False}, {"wake": True, "turn": 1}, {"turn": 8}):
+            payload = dict(base, **good)
+            self.assertIsNone(marker.validation_error(payload))
+            self.assertEqual(marker.decode(marker.compose("hi", payload)), payload)
+        for bad in ({"wake": 1}, {"wake": "false"}, {"wake": None},
+                    {"turn": True}, {"turn": False}, {"turn": 0}, {"turn": -1}, {"turn": "1"}, {"turn": 1.5}):
+            with self.subTest(bad=bad):
+                self.assertIsNotNone(marker.validation_error(dict(base, **bad)))
+                self.assertIsNone(marker.decode(marker.compose("hi", dict(base, **bad))))
+
 
 if __name__ == "__main__":
     unittest.main()

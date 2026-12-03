@@ -39,6 +39,16 @@ DEFAULTS = {
     "runner_control_variable": None,
     "coord_app_login": None,         # the GitHub App coord posts as in app mode (e.g. "my-coord-app[bot]")
     "relay_command": [],             # handoff relay argv with a "{prompt}" item; [] = the default (relay.py)
+    "wake": {
+        "max_turns": 8,              # consecutive autonomous wakes before pausing a conversation
+        "window_minutes": 30,        # rolling window for autonomous turn counting
+        "cooldown_seconds": 5,       # minimum gap between active wakes to one recipient
+        "poll_interval_seconds": 15, # conditional ETag poll cadence for remote/cloud messages
+        "allow_tmux": True,          # allow literal tmux send-keys wake when $TMUX_PANE is recorded
+        "allow_codex_queue": True,   # allow `codex queue --thread` wake for Codex sessions
+        "allow_claude_relay": True,  # allow isolated ListAgents/SendMessage relay for non-handoff msgs
+        "custom_command": [],        # optional argv template for a custom local wake adapter
+    },
     "conductor": {
         "agent_file": None,          # path to the conductor prompt
         "instructions_file": None,   # e.g. "CLAUDE.md"
@@ -108,6 +118,9 @@ def _merge(base, over, path, prefix=""):
             elif type(default) is bool:
                 if type(value) is not bool:
                     raise ConfigError(f"{path}: {field} must be a boolean")
+            elif type(default) is int:
+                if type(value) is not int or value < 0:
+                    raise ConfigError(f"{path}: {field} must be a non-negative integer")
             elif isinstance(default, list):
                 if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
                     raise ConfigError(f"{path}: {field} must be an array of strings")

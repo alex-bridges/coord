@@ -18,7 +18,7 @@ import os
 import re
 import tempfile
 import time
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Callable, Dict, Iterator, List, Optional
 from urllib.parse import quote
 
 from . import compat, config, review
@@ -74,6 +74,7 @@ def _write(path: str, data: Dict[str, Any]) -> None:
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".tmp-")
+        compat.chmod_private(fd, tmp)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(data, handle)
         compat.atomic_replace(tmp, path)
@@ -231,7 +232,7 @@ def _cache_lock(repo: str, name: str, timeout_seconds: float) -> Iterator[bool]:
                 acquired = True
                 break
             except OSError:
-                if time.monotonic() > deadline:
+                if timeout_seconds <= 0 or time.monotonic() >= deadline:
                     break
                 time.sleep(0.02)
     except OSError:
@@ -355,3 +356,388 @@ def store_cursor(repo: str, agent: str, seen_through: str, seen_ids: Optional[Li
     look back that far and skip these, so a comment created in the same second as the
     cursor is neither lost nor shown twice (Codex on #989)."""
     _write(_cursor_path(repo, agent), {"seenThrough": seen_through, "seenIds": sorted(set(seen_ids or []))})
+
+
+# MARK: - Autonomous wake caches (endpoints, listeners, events, poll, wake_state)
+
+ENDPOINT_TTL_SECONDS = 7 * 86400
+_HARNESS_NAME = re.compile(r"[A-Za-z0-9._-]{1,32}")
+_CODEX_THREAD = re.compile(
+    r"(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+    r"|[A-Za-z0-9][A-Za-z0-9._-]{0,63})"
+)
+_TMUX_PANE = re.compile(r"%[0-9]{1,10}")
+
+
+def codex_thread_error(value: Any) -> Optional[str]:
+    if not isinstance(value, str) or not _CODEX_THREAD.fullmatch(value):
+        return "expected a Codex thread UUID or safe thread name (letters, digits, '.', '_', '-'; max 64)"
+    return None
+
+
+def tmux_pane_error(value: Any) -> Optional[str]:
+    if not isinstance(value, str) or not _TMUX_PANE.fullmatch(value):
+        return "expected a tmux pane id such as %12"
+    return None
+
+
+def tmux_socket_error(value: Any) -> Optional[str]:
+    if (
+        not isinstance(value, str)
+        or not value
+        or value.startswith("-")
+        or any(ch in value for ch in ("\x00", "\r", "\n"))
+        or not os.path.isabs(value)
+    ):
+        return "expected an absolute tmux socket path without newlines or leading '-'"
+    return None
+
+
+def _sanitize_endpoint(entry: Any) -> Optional[Dict[str, Any]]:
+    if not isinstance(entry, dict):
+        return None
+    harness = entry.get("harness")
+    if not isinstance(harness, str) or not _HARNESS_NAME.fullmatch(harness):
+        return None
+    out: Dict[str, Any] = {"harness": harness}
+    if "codexThread" in entry and entry["codexThread"] is not None:
+        if codex_thread_error(entry["codexThread"]) is not None:
+            return None
+        out["codexThread"] = entry["codexThread"]
+    if "tmuxPane" in entry and entry["tmuxPane"] is not None:
+        if tmux_pane_error(entry["tmuxPane"]) is not None:
+            return None
+        out["tmuxPane"] = entry["tmuxPane"]
+    if "tmuxSocket" in entry and entry["tmuxSocket"] is not None:
+        if tmux_socket_error(entry["tmuxSocket"]) is not None:
+            return None
+        out["tmuxSocket"] = entry["tmuxSocket"]
+    at = _timestamp(entry.get("at"))
+    last_seen = _timestamp(entry.get("lastSeen")) or at
+    if at:
+        out["at"] = at
+    if last_seen:
+        out["lastSeen"] = last_seen
+    return out
+
+
+def endpoints_path(repo: str) -> str:
+    return os.path.join(cache_dir(repo), "endpoints.json")
+
+
+def load_endpoints(repo: str) -> Dict[str, Dict[str, Any]]:
+    """coord identity -> validated local harness wake endpoint metadata."""
+    data = _read(endpoints_path(repo))
+    agents = data.get("agents") if isinstance(data, dict) and data.get("version") == 1 else None
+    if not isinstance(agents, dict):
+        return {}
+    out: Dict[str, Dict[str, Any]] = {}
+    for agent, entry in agents.items():
+        if not isinstance(agent, str) or not agent:
+            continue
+        clean = _sanitize_endpoint(entry)
+        if clean is not None:
+            out[agent] = clean
+    return out
+
+
+def _epoch(timestamp: Optional[str]) -> Optional[float]:
+    if not timestamp:
+        return None
+    try:
+        parsed = review.parse_time(timestamp)
+        return parsed.timestamp() if parsed is not None else None
+    except (ValueError, OverflowError):
+        return None
+
+
+def store_endpoint(repo: str, agent: str, fields: Dict[str, Any]) -> bool:
+    """Record or refresh validated wake endpoint metadata for `agent`."""
+    candidate = _sanitize_endpoint(fields)
+    if not isinstance(agent, str) or not agent or candidate is None:
+        return False
+    with _cache_lock(repo, "endpoints.lock", 5.0) as acquired:
+        if not acquired:
+            return False
+        agents = load_endpoints(repo)
+        existing = dict(agents.get(agent) or {})
+        merged = dict(existing)
+        merged["harness"] = candidate["harness"]
+        for key in ("codexThread", "tmuxPane", "tmuxSocket"):
+            if key in candidate:
+                merged[key] = candidate[key]
+        if "at" not in merged and candidate.get("at"):
+            merged["at"] = candidate["at"]
+        if candidate.get("lastSeen"):
+            merged["lastSeen"] = candidate["lastSeen"]
+        elif candidate.get("at"):
+            merged["lastSeen"] = candidate["at"]
+        agents[agent] = merged
+        cutoff = (_epoch(merged.get("lastSeen")) or time.time()) - ENDPOINT_TTL_SECONDS
+        pruned = {
+            k: v for k, v in agents.items()
+            if k == agent or (_epoch(v.get("lastSeen") or v.get("at")) or cutoff + 1) >= cutoff
+        }
+        _write(endpoints_path(repo), {"version": 1, "agents": pruned})
+        return True
+
+
+def forget_endpoint(repo: str, agent: str) -> bool:
+    """Remove `agent` from endpoints.json."""
+    with _cache_lock(repo, "endpoints.lock", 5.0) as acquired:
+        if not acquired:
+            return False
+        agents = load_endpoints(repo)
+        if agent in agents:
+            agents.pop(agent, None)
+            _write(endpoints_path(repo), {"version": 1, "agents": agents})
+        return True
+
+
+def listeners_path(repo: str) -> str:
+    return os.path.join(cache_dir(repo), "listeners.json")
+
+
+def _valid_listener(entry: Any) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    pid = entry.get("pid")
+    agent = entry.get("agent")
+    on = entry.get("on")
+    if type(pid) is not int or pid <= 0 or not isinstance(agent, str) or not agent:
+        return False
+    if on is not None and (type(on) is not int or on <= 0):
+        return False
+    return compat.pid_alive(pid)
+
+
+def load_listeners(repo: str) -> List[Dict[str, Any]]:
+    """Active `coord wait` listener records on this machine (dead PIDs filtered out)."""
+    data = _read(listeners_path(repo))
+    rows = data.get("listeners") if isinstance(data, dict) and data.get("version") == 1 else None
+    if not isinstance(rows, list):
+        return []
+    out: List[Dict[str, Any]] = []
+    for row in rows:
+        if _valid_listener(row):
+            out.append({
+                "pid": row["pid"],
+                "agent": row["agent"],
+                "on": row.get("on"),
+                "branch": row.get("branch") if isinstance(row.get("branch"), str) else "",
+                "startedAt": _timestamp(row.get("startedAt")) or "",
+            })
+    return out
+
+
+def register_listener(repo: str, agent: str, pid: int, on: Optional[int] = None,
+                      branch: str = "", started_at: str = "") -> bool:
+    if type(pid) is not int or pid <= 0 or not isinstance(agent, str) or not agent:
+        return False
+    with _cache_lock(repo, "listeners.lock", 5.0) as acquired:
+        if not acquired:
+            return False
+        rows = [r for r in load_listeners(repo) if r["pid"] != pid]
+        rows.append({
+            "pid": pid,
+            "agent": agent,
+            "on": on,
+            "branch": branch or "",
+            "startedAt": started_at or "",
+        })
+        _write(listeners_path(repo), {"version": 1, "listeners": rows})
+        return True
+
+
+def unregister_listener(repo: str, pid: int) -> bool:
+    with _cache_lock(repo, "listeners.lock", 5.0) as acquired:
+        if not acquired:
+            return False
+        rows = load_listeners(repo)
+        filtered = [r for r in rows if r["pid"] != pid]
+        if len(filtered) != len(rows) or os.path.exists(listeners_path(repo)):
+            _write(listeners_path(repo), {"version": 1, "listeners": filtered})
+        return True
+
+
+def events_path(repo: str) -> str:
+    return os.path.join(cache_dir(repo), "events.jsonl")
+
+
+EVENTS_MAX_LINES = 1000
+EVENTS_KEEP_LINES = 500
+
+
+def _read_events_unlocked(path: str) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    try:
+        with open(path, encoding="utf-8") as handle:
+            for line in handle:
+                text = line.strip()
+                if not text:
+                    continue
+                try:
+                    item = json.loads(text)
+                except (ValueError, RecursionError):
+                    continue
+                if isinstance(item, dict) and type(item.get("seq")) is int:
+                    out.append(item)
+    except OSError:
+        return []
+    return out
+
+
+def read_events(repo: str, after_seq: int = 0) -> List[Dict[str, Any]]:
+    """Read events from the local event bus with `seq > after_seq`."""
+    rows = _read_events_unlocked(events_path(repo))
+    return [row for row in rows if row["seq"] > after_seq]
+
+
+def latest_event_seq(repo: str) -> int:
+    rows = _read_events_unlocked(events_path(repo))
+    return max((row["seq"] for row in rows), default=0)
+
+
+def append_event(repo: str, event: Dict[str, Any]) -> int:
+    """Append an event atomically to events.jsonl, deduping by comment `id`, and return `seq`."""
+    path = events_path(repo)
+    with _cache_lock(repo, "events.lock", 5.0) as acquired:
+        if not acquired:
+            return 0
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        existing = _read_events_unlocked(path)
+        event_id = event.get("id")
+        if type(event_id) is int and event_id > 0:
+            for prev in existing:
+                if prev.get("id") == event_id:
+                    return prev["seq"]
+        seq = (max((row["seq"] for row in existing), default=0)) + 1
+        record = dict(event, seq=seq)
+        if len(existing) >= EVENTS_MAX_LINES:
+            kept = existing[-(EVENTS_KEEP_LINES - 1):] + [record]
+            fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".tmp-events-")
+            try:
+                compat.chmod_private(fd, tmp)
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    for item in kept:
+                        handle.write(json.dumps(item, ensure_ascii=True, separators=(",", ":")) + "\n")
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                compat.atomic_replace(tmp, path)
+            except OSError:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp)
+        else:
+            line = json.dumps(record, ensure_ascii=True, separators=(",", ":")) + "\n"
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            handle = None
+            try:
+                compat.chmod_private(fd, path)
+                handle = os.fdopen(fd, "a", encoding="utf-8")
+                handle.write(line)
+                handle.flush()
+                os.fsync(handle.fileno())
+            except OSError:
+                if handle is None:
+                    with contextlib.suppress(OSError):
+                        os.close(fd)
+            finally:
+                if handle is not None:
+                    with contextlib.suppress(OSError):
+                        handle.close()
+        return seq
+
+
+def poll_path(repo: str) -> str:
+    return os.path.join(cache_dir(repo), "poll.json")
+
+
+def _default_poll_state() -> Dict[str, Any]:
+    return {
+        "version": 1,
+        "anchor": None,
+        "etag": None,
+        "lastPollAt": 0.0,
+        "lastCommentId": 0,
+        "pollCount": 0,
+        "notModifiedCount": 0,
+        "etagSupported": True,
+    }
+
+
+def load_poll_state(repo: str) -> Dict[str, Any]:
+    data = _read(poll_path(repo))
+    base = _default_poll_state()
+    if not isinstance(data, dict) or data.get("version") != 1:
+        return base
+    anchor = _timestamp(data.get("anchor"))
+    etag = data.get("etag") if isinstance(data.get("etag"), str) and data.get("etag") else None
+    last_poll = data.get("lastPollAt")
+    last_id = data.get("lastCommentId")
+    poll_count = data.get("pollCount")
+    not_mod = data.get("notModifiedCount")
+    etag_supported = data.get("etagSupported")
+    base["anchor"] = anchor
+    base["etag"] = etag
+    if isinstance(last_poll, (int, float)) and not isinstance(last_poll, bool):
+        base["lastPollAt"] = float(last_poll)
+    if type(last_id) is int and last_id >= 0:
+        base["lastCommentId"] = last_id
+    if type(poll_count) is int and poll_count >= 0:
+        base["pollCount"] = poll_count
+    if type(not_mod) is int and not_mod >= 0:
+        base["notModifiedCount"] = not_mod
+    if type(etag_supported) is bool:
+        base["etagSupported"] = etag_supported
+    return base
+
+
+def save_poll_state(repo: str, state: Dict[str, Any]) -> None:
+    clean = _default_poll_state()
+    for key in clean:
+        if key != "version" and key in state:
+            clean[key] = state[key]
+    _write(poll_path(repo), clean)
+
+
+@contextlib.contextmanager
+def poll_lock(repo: str, timeout_seconds: float = 0.0) -> Iterator[bool]:
+    """Coalesce conditional GitHub polling across processes on this machine."""
+    with _cache_lock(repo, "poll.lock", timeout_seconds) as acquired:
+        yield acquired
+
+
+def wake_state_path(repo: str) -> str:
+    return os.path.join(cache_dir(repo), "wake_state.json")
+
+
+def _default_wake_state() -> Dict[str, Any]:
+    return {
+        "version": 1,
+        "woken": {},
+        "lastWakeByAgent": {},
+        "lastHumanByAgent": {},
+        "stopDelivered": {},
+    }
+
+
+def load_wake_state(repo: str) -> Dict[str, Any]:
+    data = _read(wake_state_path(repo))
+    base = _default_wake_state()
+    if not isinstance(data, dict) or data.get("version") != 1:
+        return base
+    for key in ("woken", "lastWakeByAgent", "lastHumanByAgent", "stopDelivered"):
+        if isinstance(data.get(key), dict):
+            base[key] = dict(data[key])
+    return base
+
+
+def update_wake_state(repo: str, mutator: Callable[[Dict[str, Any]], Any]) -> Dict[str, Any]:
+    with _cache_lock(repo, "wake_state.lock", 5.0) as acquired:
+        state = load_wake_state(repo)
+        if not acquired:
+            return state
+        mutator(state)
+        state["version"] = 1
+        _write(wake_state_path(repo), state)
+        return state

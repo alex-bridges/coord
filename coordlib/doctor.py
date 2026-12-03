@@ -7,7 +7,7 @@ import shutil
 import sys
 from typing import Any, Dict
 
-from . import budget, cache, identity, review, snapshot
+from . import budget, cache, identity, review, snapshot, wake
 from .gh import GitHub, GitHubError, redact
 
 _PLATFORMS = {"darwin": "Darwin", "linux": "Linux", "win32": "Windows", "cygwin": "CYGWIN"}
@@ -51,7 +51,7 @@ def inspect(gh: GitHub, online: bool = False) -> Dict[str, Any]:
         "repo": gh.repo,
         "environment": {"platform": _platform_name(), "python": _python_version(),
                         "supported": os.name in ("posix", "nt") and sys.version_info >= (3, 9)},
-        "tools": {name: shutil.which(name) is not None for name in ("git", "gh", "claude", "codex")},
+        "tools": {name: shutil.which(name) is not None for name in ("git", "gh", "claude", "codex", "agy", "tmux")},
         "transport": transport,
         "authentication": {"principal": gh.principal(),
                            "mode": "app" if gh.app is not None else "user",
@@ -99,6 +99,22 @@ def inspect(gh: GitHub, online: bool = False) -> Dict[str, Any]:
         result["apiBudget"]["core"] = budget.summary(gh.repo, principal=principal) if principal else None
         result["authentication"]["readVerified"] = True
         result["status"] = "ok"
+    try:
+        ws = wake.watch_status(gh.repo)
+        result["wake"] = {
+            "claudeSessions": len(ws["sessions"]),
+            "endpoints": len(ws["endpoints"]),
+            "codexEndpoints": sum(1 for v in ws["endpoints"].values() if v.get("codexThread")),
+            "tmuxEndpoints": sum(1 for v in ws["endpoints"].values() if v.get("tmuxPane")),
+            "activeListeners": len(ws["listeners"]),
+            "watchRunning": ws["running"],
+            "watchPid": ws["pid"],
+        }
+    except Exception:
+        result["wake"] = {
+            "claudeSessions": 0, "endpoints": 0, "codexEndpoints": 0, "tmuxEndpoints": 0,
+            "activeListeners": 0, "watchRunning": False, "watchPid": None,
+        }
     if problem or not result["environment"]["supported"]:
         result["status"] = "unavailable"
     return result
@@ -107,6 +123,8 @@ def inspect(gh: GitHub, online: bool = False) -> Dict[str, Any]:
 def render(report: Dict[str, Any]) -> str:
     auth = report["authentication"]
     cached = report["cache"]
+    wake_info = report.get("wake") or {}
+    daemon_state = f"running (pid {wake_info['watchPid']})" if wake_info.get("watchRunning") else "stopped"
     return "\n".join([
         f"coord doctor: {report['status']}",
         f"agent: {report['agent']}",
@@ -117,6 +135,11 @@ def render(report: Dict[str, Any]) -> str:
         "authentication: " + ("repository read verified" if auth["readVerified"] else "not probed (use --online)"),
         "writes: not probed",
         "cache: " + (f"generated {cached['generatedAt']}, age {cached['ageSeconds']}s" if cached["present"] else "none"),
+        (
+            f"wake: watch {daemon_state}; {wake_info.get('claudeSessions', 0)} claude session(s), "
+            f"{wake_info.get('codexEndpoints', 0)} codex / {wake_info.get('tmuxEndpoints', 0)} tmux endpoint(s), "
+            f"{wake_info.get('activeListeners', 0)} active listener(s)"
+        ),
         *([f"problem: {auth['problem']}"] if auth["problem"] else []),
         *(f"warning: {warning}" for warning in report.get("warnings") or []),
         "Codex cloud: not probed; native Windows: supported",

@@ -45,6 +45,7 @@ missing key stops with a message naming it.
 | `keychain_service` | `coord-github-app` | the Keychain item holding the GitHub App's key |
 | `state_dir_name` | `coord` | per-user state under `~/.cache/<name>`, `~/.config/<name>`, `~/Library/Caches/<name>` |
 | `legacy_state_dir_names` | `[]` | older names still read when the new one has nothing, never written |
+| `wake` | `{max_turns: 8, window_minutes: 30, cooldown_seconds: 5, poll_interval_seconds: 15, ...}` | autonomous agent-to-agent wake limits, adapter toggles (`allow_codex_queue`, `allow_tmux`, `allow_claude_relay`), and optional `custom_command` |
 
 The conductor adds its `agent_file`, `instructions_file` and `guard_hook` to the guarded
 `owner_only_paths` list. The repository is read from the `origin` remote (`COORD_REPO`
@@ -91,8 +92,12 @@ coord doctor           # offline identity, runtime, transport and cache prefligh
 coord doctor --online --json # verify one repository read; never tests writes
 coord claim 123 --files src/foo.py --note "one line of context"
 coord release 123 --note "handed to …"
-coord send --on 123 "question about the API"                 # to whoever works on #123
+coord send --on 123 "question about the API"                 # to whoever works on #123 (auto-wakes peers)
+coord send --on 123 --fyi "closing note"                     # durable on GitHub without waking peers
 coord send --to 'codex@*' "rebasing main in 10 min"        # to every Codex agent
+coord wait --on 123                                          # block until a wakeable message arrives (local bus + ETag 304)
+coord watch [status | install]                               # wake idle local sessions across Codex, tmux, and Claude
+coord hook <session-start|stop|user-prompt>                  # fail-open lifecycle hook handlers (Claude Code & Antigravity)
 coord inbox            # messages to you + comments on your claimed work; --peek, --all
 coord send --handoff --to <agent> "take over PR #42: …"   # a handoff; prints how to wake the recipient (see Handoffs)
 coord session register my-session-2   # this session's harness name, so a sender on this machine can wake it
@@ -135,7 +140,7 @@ review thread was resolved; there a thread counts as answered only if someone re
 
 Exit codes: `0` success, `1` usage, `2` conflict (someone else holds the claim, or
 you lost a simultaneous claim), `3` GitHub or `gh` error, `4` not found, `5` the API
-budget guard refused (see below).
+budget guard refused (see below), `6` `coord wait` timed out without a matching message.
 
 ## The API budget
 
@@ -335,7 +340,8 @@ naming the agent:
 Automatic ids are `<harness>@<host>:<worktree-label>-<16-hex-digest>`. The label is
 readable; the digest distinguishes tasks and same-named worktrees. `codex` is detected
 from a checkout under `~/.codex/` or a `CODEX_*` variable; other harnesses include
-`claude`, `claude-cloud`, `actions`, and `human`.
+`claude`, `claude-cloud`, `agy` (Antigravity, `ANTIGRAVITY_CONVERSATION_ID`), `actions`,
+and `human`.
 
 Identity precedence is:
 1. `COORD_AGENT`: the exact address supplied by the caller (also used by the train and conductor).
@@ -598,6 +604,36 @@ reading the board. SIGTERM, SIGINT or (POSIX) SIGHUP to the watcher kills a runn
 process group first; a signal the watcher inherited as ignored (`nohup`, a background job)
 stays ignored. Registry names are checked on every read, so a session id or a
 malformed name in `sessions.json` reaches no wake line and no relay.
+
+## Autonomous agent-to-agent wakeups (`wait`, `watch`, `hook`)
+
+`coord` supports autonomous multi-turn conversation between agents across Claude Code, Codex,
+Antigravity (`agy`), and cross-machine or cloud sessions (`coordlib/wake.py`):
+
+- **Instant local event bus + zero-quota ETag polling:** Same-machine `coord send` appends an
+  event to `events.jsonl` (`<250ms` wakeup, 0 extra GitHub reads). Cross-machine and cloud
+  agents use coalesced `If-None-Match` (`ETag`) polling on `repos/{repo}/issues/comments?since=<anchor>`,
+  which returns `304 Not Modified` at 0 rate-limit cost while idle (`poll.lock` / `poll.json`).
+  If GitHub quota drops below `COORD_BUDGET_READ_FLOOR`, remote polling pauses automatically
+  while local `events.jsonl` delivery continues.
+- **Agent-side listener (`coord wait`):** Blocks until a wakeable message arrives (either on the
+  local bus or via conditional poll), advances the agent's inbox cursor, and exits `0` (or `6`
+  on timeout). Live listeners register in `listeners.json` (pruned by PID liveness) so `coord send`
+  and `coord watch` avoid double-waking sessions already waiting in `coord wait`.
+- **Idle-session daemon (`coord watch`) & fast-wake on `send`:** `coord send` immediately runs
+  zero-LLM adapters (`codex queue --thread` for auto-detected `CODEX_THREAD_ID`, literal
+  `tmux send-keys -l` for `$TMUX_PANE`) for idle local recipients, and `coord watch` (installable
+  on macOS with `coord watch install`) continuously covers idle Codex, tmux, and registered Claude
+  sessions (`ListAgents`/`SendMessage`) plus untaken `--handoff` items.
+- **Identifier-only security & trusted authors:** Automated wakes never pass untrusted comment
+  bodies into any CLI argument, prompt, or hook `reason`; remote wakes require a trusted author
+  (`owner_login`, `owner_logins`, `coord_app_login`, or `reviewer_bot_login`).
+- **Turn-cap circuit breaker:** Direct and `--on #N` messages auto-wake by default (`--fyi` /
+  `--no-wake` sets `"wake": false` for informational/closing notes). To prevent ping-pong loops,
+  `coord` stamps an additive `"turn"` counter on `coord:v1` messages and pauses autonomous wakes
+  after `wake.max_turns` (default 8) consecutive autonomous turns within `wake.window_minutes`
+  (default 30). Human prompts (`coord hook user-prompt`), `--fyi`, `--force-wake`, or
+  `--reset-turns` reset the counter.
 
 ## Session start
 
@@ -901,6 +937,6 @@ coord conductor pause --for 1d             # pause every box for up to 14 days p
 conductor's heartbeats and pauses), `doctor.py` (preflight), `runtime.py` (model adapters),
 `train.py` / `train_step.py` (batch planning and execution), `train_metrics.py` (receipts
 and resource accounting), `conductor.py` (the watcher), `reviewer.py` (reviews on request),
-`cli.py`. The conductor's installer is `conductor/install.sh`. Tests:
+`wake.py` (autonomous wake engine, conditional ETag poller, `wait` and `watch`), `cli.py`. The conductor's installer is `conductor/install.sh`. Tests:
 `cd tests && python3 -m unittest discover -s . -p 'test_*.py'`. The app tests use a
 throwaway key, a fake `security` and a fake GitHub; none reads the real Keychain.
