@@ -82,6 +82,9 @@ _FIELDS: Dict[str, Callable[[Any], bool]] = {
     "reviewRuns": _texts, "handoffKeys": _texts,
     # A `send --handoff` message, and the ack message that takes it (the handoff's comment id).
     "handoff": lambda value: type(value) is bool, "ack": _positive_int, "relayGaveUp": _positive_int,
+    # Autonomous conversation wake control: wake=False for --fyi/--no-wake closing notes;
+    # turn counts consecutive autonomous turns in an exchange for cross-machine loop breaking.
+    "wake": lambda value: type(value) is bool, "turn": _positive_int,
 }
 _REQUIRED = {
     "claim": ("issue",), "release": ("issue",), "msg": ("to",),

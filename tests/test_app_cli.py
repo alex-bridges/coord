@@ -179,8 +179,11 @@ class RoutingTests(AppCliTestCase):
                  ["conductor", "resume"], ["conductor", "escalate", "x"],
                  ["token", "status"], ["token", "exec", "--", "true"], ["token", "import-key", "x.pem"],
                  ["session", "register", "s"], ["session", "show"], ["session", "forget"],
-                 ["handoff", "take", "9"], ["handoff", "status", "9"], ["handoff", "list"], ["handoff", "watch", "--dry-run"]]
-        self.assertEqual({tuple(argv[:2]) if argv[0] in ("train", "outage", "conductor", "token", "session", "handoff") else (argv[0],)
+                 ["handoff", "take", "9"], ["handoff", "status", "9"], ["handoff", "list"], ["handoff", "watch", "--dry-run"],
+                 ["wait", "--timeout", "0.01"], ["watch", "run", "--once", "--dry-run"], ["watch", "status"],
+                 ["watch", "install", "--dry-run"],
+                 ["hook", "session-start"], ["hook", "stop"], ["hook", "user-prompt"]]
+        self.assertEqual({tuple(argv[:2]) if argv[0] in ("train", "outage", "conductor", "token", "session", "handoff", "watch", "hook") else (argv[0],)
                           for argv in argvs}, parser_commands(), "every subcommand is decided here")
         for argv in argvs:
             args = cli.parser().parse_args(argv)
@@ -946,10 +949,13 @@ class NoLeakTests(AppCliTestCase):
             ["session", "register", "worker-a"], ["session", "show"], ["session", "forget"],
             ["handoff", "take", "101"], ["handoff", "status", "101"], ["handoff", "list", "--from", "all", "--unacked"],
             ["handoff", "watch", "--dry-run"],
+            ["wait", "--timeout", "0.01"],
+            ["watch", "run", "--once", "--dry-run"], ["watch", "status"], ["watch", "install", "--dry-run"],
+            ["hook", "session-start"], ["hook", "stop"], ["hook", "user-prompt"],
         ]
 
     def test_no_subcommand_prints_a_secret(self):
-        commands = {tuple(argv[:2]) if argv[0] in ("train", "outage", "conductor", "token", "session", "handoff")
+        commands = {tuple(argv[:2]) if argv[0] in ("train", "outage", "conductor", "token", "session", "handoff", "watch", "hook")
                     else (argv[0],) for argv in self.argvs()}
         for scenario in ("minting", "cached", "mint refused", "keychain fails"):
             self.diagnosis_fails = scenario in ("mint refused", "keychain fails")

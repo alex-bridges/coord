@@ -67,6 +67,14 @@ PROMPT = (
     "Call no other tool and send nothing else. Then reply with one word: RELAYED if you sent "
     "it, NOT_LISTED if no session with exactly that name is listed."
 )
+MESSAGE_PROMPT = (
+    "You relay one notice and nothing else. Call ListAgents. If a session named exactly "
+    "{session} is listed, call SendMessage once, addressed to {session}, with exactly this "
+    "message text: coord message {message} on #{number} (relay attempt {attempt}): run "
+    "`coord inbox`. "
+    "Call no other tool and send nothing else. Then reply with one word: RELAYED if you sent "
+    "it, NOT_LISTED if no session with exactly that name is listed."
+)
 RELAY_TOOLS = "ListAgents,SendMessage"
 # The conductor's diagnosis recipe (runtime.claude_command, role "diagnose"): safe mode (no
 # user hooks, plugins, skills or CLAUDE.md), dontAsk, no MCP servers, no prompts, nothing
@@ -79,7 +87,7 @@ DEFAULT_COMMAND = ["claude", "-p", "{prompt}", "--tools", RELAY_TOOLS, "--allowe
 SCRUBBED = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "COORD_AGENT",
             "COORD_SESSION_ID", "CODEX_THREAD_ID", "CONDUCTOR_WAKE", "CLAUDE_CODE_SESSION_ID",
             "CLAUDE_CODE_REMOTE_SESSION_ID", "CLAUDE_CODE_CHILD_SESSION", "CLAUDECODE")
-SCRUBBED_PREFIXES = ("CLAUDE_CODE_MESSAGING_", "COORD_")
+SCRUBBED_PREFIXES = ("CLAUDE_CODE_MESSAGING_", "COORD_", "ANTIGRAVITY_")
 
 Runner = Callable[[List[str], str, Dict[str, str], int], "subprocess.CompletedProcess[str]"]
 
@@ -108,6 +116,14 @@ def prompt(handoff_id: Any, number: Any, session: Any, attempt: Any = 1) -> str:
                          number=checked(number, _NUMBER, "issue or PR number"),
                          session=session_name(session),
                          attempt=checked(attempt, _ATTEMPT, "attempt number"))
+
+
+def message_prompt(message_id: Any, number: Any, session: Any, attempt: Any = 1) -> str:
+    """The fixed relay text for an ordinary direct message, or IdentifierError."""
+    return MESSAGE_PROMPT.format(message=checked(message_id, _HANDOFF_ID, "message id"),
+                                 number=checked(number, _NUMBER, "issue or PR number"),
+                                 session=session_name(session),
+                                 attempt=checked(attempt, _ATTEMPT, "attempt number"))
 
 
 def command(text: str, model: str = DEFAULT_MODEL) -> List[str]:

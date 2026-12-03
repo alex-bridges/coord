@@ -70,7 +70,8 @@ class DoctorTests(unittest.TestCase):
         self.assertEqual(report["transport"], "gh")
         self.assertEqual(report["status"], "unverified")
         self.assertFalse(report["authentication"]["readVerified"])
-        self.assertEqual(report["tools"], {"git": True, "gh": True, "claude": False, "codex": True})
+        self.assertEqual(report["tools"], {"git": True, "gh": True, "claude": False, "codex": True,
+                                           "agy": False, "tmux": False})
 
     def test_offline_app_principal_never_requests_a_token(self):
         app = Mock()

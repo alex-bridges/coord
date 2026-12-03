@@ -15,8 +15,8 @@ import time
 import urllib.parse
 from typing import Any, Dict, List, NoReturn, Optional
 
-from . import EXIT_BACKEND, EXIT_BUDGET, EXIT_CONFLICT, EXIT_NOT_FOUND, EXIT_OK, EXIT_USAGE
-from . import apptoken, budget, cache, config, doctor, handoff, identity, relay, lease, marker, outage, render, review, snapshot, train, train_metrics, train_step
+from . import EXIT_BACKEND, EXIT_BUDGET, EXIT_CONFLICT, EXIT_NOT_FOUND, EXIT_OK, EXIT_TIMEOUT, EXIT_USAGE
+from . import apptoken, budget, cache, config, doctor, handoff, identity, relay, lease, marker, outage, render, review, snapshot, train, train_metrics, train_step, wake
 from .gh import AppAuthError, GitHub, GitHubError, NotFound, redact, repo_from_remote_url
 
 # Which identity each command uses in app mode. Every command not in USER_IDENTITY runs on
@@ -381,8 +381,17 @@ def filter_snapshot(
     return dict(snap, prs=prs, claims=claims, overlaps=overlaps, train=train_entries), labels
 
 
+def _maybe_touch_endpoint(repo: str, me: str) -> None:
+    """Best-effort refresh of local harness wake endpoint metadata; never fails a command."""
+    try:
+        wake.touch_local_endpoint(repo, me, os.environ, snapshot.now_utc())
+    except Exception:
+        pass
+
+
 def cmd_board(args: argparse.Namespace, gh: GitHub) -> int:
     me = identity.agent_id()
+    _maybe_touch_endpoint(gh.repo, me)
     branch = identity.git_branch()
     snap = get_snapshot(gh, 0 if args.fresh else args.max_age)
     unread = unread_direct(snap, me, cache.load_cursor(gh.repo, me), branch,
@@ -434,6 +443,7 @@ def _issue_claims(gh: GitHub, number: int, prs: List[Dict[str, Any]]) -> List[Di
 
 def cmd_claim(args: argparse.Namespace, gh: GitHub) -> int:
     me = identity.agent_id()
+    _maybe_touch_endpoint(gh.repo, me)
     branch = args.branch or identity.git_branch()
     if not branch or branch in ("main", "master", _local_default_branch()):
         raise UsageError("name the branch you will work on with --branch (you are not on a feature branch)")
@@ -555,6 +565,7 @@ def _commits_ahead_of_main() -> Optional[int]:
 
 def cmd_release(args: argparse.Namespace, gh: GitHub) -> int:
     me = identity.agent_id()
+    _maybe_touch_endpoint(gh.repo, me)
     if not args.everyone:
         mine = [c for c in _issue_claims(gh, args.issue, []) if c["agent"] == me]
         if not mine:
@@ -579,6 +590,7 @@ def cmd_release(args: argparse.Namespace, gh: GitHub) -> int:
 
 def cmd_send(args: argparse.Namespace, gh: GitHub) -> int:
     me = identity.agent_id()
+    _maybe_touch_endpoint(gh.repo, me)
     if args.on is not None and not args.to and args.on in known_mailboxes(gh.repo):
         # --on N alone reaches whoever works on N; nobody works on the mailbox (#1070).
         raise UsageError(f"#{args.on} is the mailbox issue: nobody works on it, so --on alone reaches no one. "
@@ -588,7 +600,42 @@ def cmd_send(args: argparse.Namespace, gh: GitHub) -> int:
                          "(not all, a prefix ending in *, or #N)")
     recipients = args.to or (["all"] if args.on is None else [f"#{args.on}"])
     target = args.on if args.on is not None else find_or_create_mailbox(gh)
-    payload = {"kind": "msg", "v": 1, "agent": me, "to": recipients}
+    is_broadcast = recipients == ["all"]
+    fyi = bool(getattr(args, "fyi", False))
+    force_wake = bool(getattr(args, "force_wake", False))
+    reset_turns = bool(getattr(args, "reset_turns", False))
+
+    now = snapshot.now_utc()
+    cached_snap = cache.load_snapshot(gh.repo, float("inf"))
+    sessions = cache.load_sessions(gh.repo)
+    endpoints = cache.load_endpoints(gh.repo)
+    listeners = cache.load_listeners(gh.repo)
+    events = cache.read_events(gh.repo)
+    mailboxes = known_mailboxes(gh.repo)
+    resolved = wake.resolve_recipients(
+        recipients, args.on, me,
+        snap=cached_snap, events=events, sessions=sessions,
+        endpoints=endpoints, listeners=listeners, now=now,
+        mailbox_numbers=mailboxes,
+    )
+    cfg = wake.settings(os.environ)
+    wake_state = cache.load_wake_state(gh.repo)
+    scope = wake.conversation_scope(args.on, me, resolved, mailbox_numbers=mailboxes)
+
+    paused_by_cap = False
+    turn: Optional[int] = None
+    if not fyi and not is_broadcast:
+        if force_wake or reset_turns:
+            turn = 1
+        else:
+            turn = wake.compute_turn(
+                scope, me, now, cached_snap, events, wake_state,
+                cfg["windowMinutes"], mailbox_numbers=mailboxes, repo=gh.repo,
+            )
+            if wake.turn_cap_exceeded(turn, cfg["maxTurns"]):
+                paused_by_cap = True
+
+    payload: Dict[str, Any] = {"kind": "msg", "v": 1, "agent": me, "to": recipients}
     human = identity.human_user()
     if human:
         payload["human"] = human
@@ -598,6 +645,10 @@ def cmd_send(args: argparse.Namespace, gh: GitHub) -> int:
         payload["on"] = args.on
     else:
         cache.remember_mailboxes(gh.repo, [target])
+    if fyi or paused_by_cap:
+        payload["wake"] = False
+    if turn is not None:
+        payload["turn"] = turn
     heading = (f"**{'Handoff from' if args.handoff else 'From'}** `{me}` **to** "
                + ", ".join(f"`{r}`" for r in recipients))
     # The record first: a wake that fails afterwards loses nothing.
@@ -610,13 +661,63 @@ def cmd_send(args: argparse.Namespace, gh: GitHub) -> int:
     for line in down_warnings(gh.repo, recipients):
         print(line)
     if isinstance(comment_id, int):
-        now = snapshot.now_utc()
         created = posted.get("created_at")
-        sent_at = (created if isinstance(created, str) and len(created) >= 19 else snapshot.iso(now))[11:19] + "Z"
-        where = f"#{args.on}" if args.on is not None else f"mailbox #{target}"
-        text = handoff.wake_text("handoff" if args.handoff else "message", comment_id, me, where, sent_at)
-        for line in handoff.wake_lines(recipients, cache.load_sessions(gh.repo), text, now, render.ago):
-            print(line)
+        created_iso = created if isinstance(created, str) and len(created) >= 19 else snapshot.iso(now)
+        sent_at = created_iso[11:19] + "Z"
+        should_wake = not fyi and not paused_by_cap and not is_broadcast
+        cache.append_event(gh.repo, {
+            "id": comment_id,
+            "on": target,
+            "from": me,
+            "to": list(recipients),
+            "resolvedTo": resolved,
+            "at": created_iso,
+            "url": posted.get("html_url") or "",
+            "text": args.text,
+            "wake": should_wake,
+            "handoff": bool(args.handoff),
+            "turn": turn,
+            "trusted": True,
+            "source": "local",
+        })
+        if paused_by_cap:
+            print(f"wake: PAUSED (autonomous turn limit {cfg['maxTurns']} reached on {scope} in the last "
+                  f"{int(cfg['windowMinutes'])}m). Message posted to GitHub; pass --force-wake or "
+                  "--reset-turns to continue waking.")
+        elif should_wake:
+            local_outcomes: List[Dict[str, Any]] = []
+            if cfg["sendAutoWake"] and not getattr(args, "no_local_wake", False) and resolved:
+                local_outcomes = wake.dispatch_wakes(
+                    gh.repo,
+                    {
+                        "id": comment_id, "on": target, "from": me, "to": list(recipients),
+                        "at": created_iso, "wake": True, "handoff": bool(args.handoff),
+                        "turn": turn, "trusted": True,
+                    },
+                    resolved,
+                    allow_llm=False,
+                    env=os.environ,
+                    now=now,
+                )
+            for item in local_outcomes:
+                if item["status"] == "listener-active":
+                    print(f"wake: signaled active `coord wait` listener for {item['agent']} (pid {item['pid']})")
+                elif item["status"] == "woken":
+                    print(f"wake: woke {item['agent']} via {item['adapter']}")
+                elif item["status"] == "turn-cap":
+                    print(f"wake: PAUSED ({item['agent']} hit autonomous turn limit {item['maxTurns']})")
+
+            handled_local = {item["agent"] for item in local_outcomes if item["status"] in ("listener-active", "woken")}
+            where = f"#{args.on}" if args.on is not None else f"mailbox #{target}"
+            text = handoff.wake_text("handoff" if args.handoff else "message", comment_id, me, where, sent_at)
+            hint_recipients = list(recipients)
+            for agent in resolved:
+                if agent not in hint_recipients and agent in sessions:
+                    hint_recipients.append(agent)
+            filtered_sessions = {k: v for k, v in sessions.items() if k not in handled_local}
+            wake_targets = [r for r in hint_recipients if r not in handled_local]
+            for line in handoff.wake_lines(wake_targets, filtered_sessions, text, now, render.ago):
+                print(line)
     return EXIT_OK
 
 
@@ -624,48 +725,118 @@ def cmd_send(args: argparse.Namespace, gh: GitHub) -> int:
 
 
 def cmd_session_register(args: argparse.Namespace, gh: GitHub) -> int:
-    """Record this session's harness name against its coord identity, on this machine only:
-    only a session on the same machine can message it, so no GitHub record is written."""
-    error = handoff.session_name_error(args.name)
-    if error:
-        raise UsageError(error)
+    """Record this session's harness name or local wake endpoint, on this machine only:
+    only a session on the same machine can wake it, so no GitHub record is written."""
+    name = getattr(args, "name", None)
+    auto = bool(getattr(args, "auto", False))
+    codex_thread = getattr(args, "codex_thread", None)
+    tmux_pane = getattr(args, "tmux_pane", None)
+    if not name and not auto and not codex_thread and not tmux_pane:
+        raise UsageError("pass a session name, or --auto / --codex-thread / --tmux-pane")
+
     me = identity.agent_id()
-    if not cache.store_session(gh.repo, me, args.name, snapshot.iso(snapshot.now_utc())):
-        print(f"coord: the session registry ({cache.sessions_path(gh.repo)}) is busy or not writable; "
-              "nothing was registered", file=sys.stderr)
-        return EXIT_BACKEND
-    print(f"registered {me} as session `{args.name}` on this machine ({cache.sessions_path(gh.repo)}). "
-          "A sender on this machine can now wake you; run it again if your session name changes.")
+    now_iso = snapshot.iso(snapshot.now_utc())
+    if name is not None:
+        error = handoff.session_name_error(name)
+        if error:
+            raise UsageError(error)
+        if not cache.store_session(gh.repo, me, name, now_iso):
+            print(f"coord: the session registry ({cache.sessions_path(gh.repo)}) is busy or not writable; "
+                  "nothing was registered", file=sys.stderr)
+            return EXIT_BACKEND
+        print(f"registered {me} as session `{name}` on this machine ({cache.sessions_path(gh.repo)}). "
+              "A sender on this machine can now wake you; run it again if your session name changes.")
+
+    if auto or codex_thread or tmux_pane:
+        fields: Dict[str, Any] = {}
+        if auto:
+            detected = wake.detect_local_endpoint(os.environ, me)
+            if detected:
+                fields.update(detected)
+        if codex_thread is not None:
+            err = cache.codex_thread_error(codex_thread)
+            if err:
+                raise UsageError(err)
+            fields["codexThread"] = codex_thread
+            fields.setdefault("harness", "codex")
+        if tmux_pane is not None:
+            err = cache.tmux_pane_error(tmux_pane)
+            if err:
+                raise UsageError(err)
+            fields["tmuxPane"] = tmux_pane
+            tmux_env = os.environ.get("TMUX") or ""
+            sock = tmux_env.split(",", 1)[0] if tmux_env else ""
+            if sock and cache.tmux_socket_error(sock) is None:
+                fields["tmuxSocket"] = sock
+            fields.setdefault("harness", me.split("@", 1)[0] if "@" in me else identity.detect_harness(os.environ, ""))
+        if not fields:
+            print(f"no local wake endpoint (CODEX_THREAD_ID, TMUX_PANE, or agy) detected for {me}")
+            return EXIT_OK
+        fields.setdefault("harness", me.split("@", 1)[0] if "@" in me else identity.detect_harness(os.environ, ""))
+        fields.setdefault("at", now_iso)
+        fields["lastSeen"] = now_iso
+        if not cache.store_endpoint(gh.repo, me, fields):
+            print(f"coord: the endpoint registry ({cache.endpoints_path(gh.repo)}) is busy or not writable",
+                  file=sys.stderr)
+            return EXIT_BACKEND
+        parts = [f"{k}={fields[k]}" for k in ("harness", "codexThread", "tmuxPane") if k in fields]
+        print(f"registered wake endpoint for {me} ({', '.join(parts)})")
     return EXIT_OK
 
 
 def cmd_session_forget(args: argparse.Namespace, gh: GitHub) -> int:
     me = args.agent or identity.agent_id()
-    if me not in cache.load_sessions(gh.repo):
+    had_session = me in cache.load_sessions(gh.repo)
+    had_endpoint = me in cache.load_endpoints(gh.repo)
+    if not had_session and not had_endpoint:
         print(f"{me} has no registered session on this machine")
         return EXIT_OK
-    if not cache.store_session(gh.repo, me, None, snapshot.iso(snapshot.now_utc())):
+    if had_session and not cache.store_session(gh.repo, me, None, snapshot.iso(snapshot.now_utc())):
         print("coord: the session registry is busy or not writable; nothing was removed", file=sys.stderr)
         return EXIT_BACKEND
-    print(f"forgot the session name of {me}")
+    if had_endpoint and not cache.forget_endpoint(gh.repo, me):
+        print("coord: the endpoint registry is busy or not writable; nothing was removed", file=sys.stderr)
+        return EXIT_BACKEND
+    print(f"forgot the session name of {me}" if had_session else f"forgot wake endpoint for {me}")
     return EXIT_OK
 
 
 def cmd_session_show(args: argparse.Namespace, gh: GitHub) -> int:
     sessions = cache.load_sessions(gh.repo)
+    endpoints = cache.load_endpoints(gh.repo)
+    listeners = cache.load_listeners(gh.repo)
     address = args.agent
     agents = sorted(a for a in sessions if address is None or identity.matches(address, a))
+    ep_agents = sorted(a for a in endpoints if address is None or identity.matches(address, a))
+    matched_listeners = [row for row in listeners if address is None or identity.matches(address, row["agent"])]
     now = snapshot.now_utc()
     if args.json:
-        print(json.dumps({"schema": 1, "sessions": [{"agent": a, **sessions[a]} for a in agents]}, indent=2))
+        print(json.dumps({
+            "schema": 1,
+            "sessions": [{"agent": a, **sessions[a]} for a in agents],
+            "endpoints": [{"agent": a, **endpoints[a]} for a in ep_agents],
+            "listeners": matched_listeners,
+        }, indent=2))
         return EXIT_OK
-    if not agents:
+    if not agents and not ep_agents and not matched_listeners:
         print(f"no session on this machine is registered{' for ' + address if address else ''}")
         return EXIT_OK
     for agent in agents:
         print(f"{agent}  session `{sessions[agent]['name']}`  registered {render.ago(sessions[agent].get('at'), now)} ago")
-    print("A name can be stale (the session ended, or another took the name): message it only if it is in "
-          "your ListAgents.")
+    if agents:
+        print("A name can be stale (the session ended, or another took the name): message it only if it is in "
+              "your ListAgents.")
+    for agent in ep_agents:
+        ep = endpoints[agent]
+        details = [f"harness={ep['harness']}"]
+        if ep.get("codexThread"):
+            details.append(f"codexThread={ep['codexThread']}")
+        if ep.get("tmuxPane"):
+            details.append(f"tmuxPane={ep['tmuxPane']}")
+        print(f"{agent}  endpoint ({', '.join(details)})  seen {render.ago(ep.get('lastSeen') or ep.get('at'), now)} ago")
+    for row in matched_listeners:
+        scope = f" on #{row['on']}" if row.get("on") else ""
+        print(f"{row['agent']}  listening (pid {row['pid']}{scope})  started {render.ago(row.get('startedAt'), now)} ago")
     return EXIT_OK
 
 
@@ -1033,6 +1204,7 @@ def open_handoffs(snap: Dict[str, Any], me: str, issue_comments: List[Dict[str, 
 
 def cmd_inbox(args: argparse.Namespace, gh: GitHub) -> int:
     me = identity.agent_id()
+    _maybe_touch_endpoint(gh.repo, me)
     if getattr(gh, "budget_low", None) or getattr(gh, "app_unavailable", None):
         return inbox_from_snapshot(args, gh, me)
     return inbox_read(args, gh, me)
@@ -1752,6 +1924,334 @@ def cmd_conductor_escalate(args: argparse.Namespace, gh: GitHub) -> int:
     return EXIT_OK
 
 
+# MARK: - Autonomous Wait, Watch, and Lifecycle Hooks
+
+
+def _format_wait_item(item: Dict[str, Any]) -> str:
+    where = f"#{item['on']}" if item.get("on") is not None else "mailbox"
+    turn = f" · turn {item['turn']}" if item.get("turn") else ""
+    tag = " · handoff" if item.get("handoff") else ""
+    fyi = " · fyi" if item.get("wake") is False else ""
+    body = "  " + (item.get("text") or "").replace("\n", "\n  ")
+    lines = [f"[{item.get('at') or ''}] {item.get('from') or '?'} · {where}{turn}{tag}{fyi}", body]
+    if item.get("url"):
+        lines.append(f"  {item['url']}")
+    if item.get("handoff"):
+        lines.append(f"  a handoff: take it with `coord handoff take {item['id']}`")
+    return "\n".join(lines)
+
+
+def cmd_wait(args: argparse.Namespace, gh: GitHub) -> int:
+    me = identity.agent_id()
+    _maybe_touch_endpoint(gh.repo, me)
+    branch = identity.git_branch()
+    cfg = wake.settings(os.environ)
+    timeout = wake.DEFAULT_WAIT_TIMEOUT if args.timeout is None else float(args.timeout)
+    interval = cfg["pollIntervalSeconds"] if args.interval is None else float(args.interval)
+    if timeout < 0:
+        raise UsageError("--timeout must be >= 0")
+    if interval < 1.0:
+        raise UsageError("--interval must be >= 1 second")
+
+    streamed: List[Dict[str, Any]] = []
+
+    def on_item(item: Dict[str, Any]) -> None:
+        streamed.append(item)
+        if args.json:
+            print(json.dumps(item, ensure_ascii=True), flush=True)
+        else:
+            print(_format_wait_item(item), flush=True)
+
+    result = wake.wait_for_messages(
+        gh, me, branch,
+        on_number=args.on,
+        from_agent=args.from_agent,
+        timeout=timeout,
+        interval=interval,
+        stream=bool(args.stream),
+        include_fyi=bool(args.include_fyi),
+        peek=bool(args.peek),
+        any_author=bool(args.any_author),
+        on_item=on_item if args.stream else None,
+        env=os.environ,
+    )
+    if args.stream:
+        return EXIT_TIMEOUT if result["status"] == "timeout" and not streamed else EXIT_OK
+    if result["status"] == "timeout":
+        if args.json:
+            print(json.dumps({"schema": 1, "status": "timeout", "me": me, "items": [], "turnCapReached": False}, indent=2))
+        else:
+            print(f"coord wait: timed out after {int(timeout)}s with no new wakeable messages for {me}")
+        return EXIT_TIMEOUT
+
+    items = result["items"]
+    if args.json:
+        print(json.dumps({
+            "schema": 1,
+            "status": "message",
+            "me": me,
+            "items": items,
+            "turnCapReached": result["turnCapReached"],
+        }, indent=2))
+        return EXIT_OK
+
+    print(f"{len(items)} message{'s' if len(items) != 1 else ''} for {me}:")
+    for item in items:
+        print("\n" + _format_wait_item(item))
+    if result["turnCapReached"]:
+        print(f"\nPAUSED: autonomous turn limit ({cfg['maxTurns']}) reached. "
+              "Check with the user or pass --force-wake to continue.")
+    first = items[0]
+    reply_target = f"--on {first['on']}" if isinstance(first.get("on"), int) else f"--to {first.get('from')}"
+    listen_scope = f" --on {args.on}" if args.on else ""
+    print(f"\nreply: coord send {reply_target} \"...\" (or --fyi to close without waking) · "
+          f"keep listening: coord wait{listen_scope}")
+    return EXIT_OK
+
+
+def cmd_watch(args: argparse.Namespace, gh: GitHub) -> int:
+    try:
+        directory = relay.state_dir(gh.repo)
+    except ValueError as error:
+        raise UsageError(str(error)) from None
+    cfg = wake.settings(os.environ)
+    interval = cfg["pollIntervalSeconds"] if args.interval is None else float(args.interval)
+    if interval < 1.0:
+        raise UsageError("--interval must be >= 1 second")
+
+    def post(number: int, text: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+        try:
+            return post_comment(gh, number, text, payload)
+        finally:
+            cache.invalidate_snapshot(gh.repo)
+
+    def read(number: int, since: str) -> List[Dict[str, Any]]:
+        return trusted_coord_comments(
+            gh, gh.rest_paginated(f"repos/{{repo}}/issues/{number}/comments?since={since}&per_page=100"))
+
+    daemon = wake.WatchDaemon(
+        gh, post, read=read, env=os.environ, state_directory=directory,
+        interval=interval, max_age=float(args.max_age), allow_llm_relay=not args.no_llm_relay,
+    )
+    lines = daemon.run(once=bool(args.once or args.dry_run), dry_run=bool(args.dry_run))
+    if args.json:
+        print(json.dumps({"schema": 1, "status": "ok", "stateDir": directory, "lines": lines}, indent=2))
+    else:
+        for line in lines:
+            print(line)
+    return EXIT_OK
+
+
+def cmd_watch_status(args: argparse.Namespace, gh: GitHub) -> int:
+    try:
+        status = wake.watch_status(gh.repo)
+    except ValueError as error:
+        raise UsageError(str(error)) from None
+    if args.json:
+        print(json.dumps(status, indent=2))
+        return EXIT_OK
+    state = f"running (pid {status['pid']})" if status["running"] else "stopped"
+    poll = status["poll"]
+    print(f"coord watch ({status['repo']}): {state}")
+    print(f"  state dir: {status['stateDir']}")
+    if status.get("heartbeatAt"):
+        print(f"  last heartbeat: {status['heartbeatAt']} (interval {status.get('interval')}s)")
+    print(f"  polls: {poll['pollCount']} total, {poll['notModifiedCount']} 304 Not Modified, "
+          f"etag={'yes' if poll['etag'] else 'no'}")
+    print(f"  registered: {len(status['sessions'])} claude session(s), "
+          f"{len(status['endpoints'])} endpoint(s), {len(status['listeners'])} active listener(s)")
+    for entry in status["recentWakes"][-5:]:
+        print(f"  recent wake: {entry.get('at')} comment #{entry.get('commentId')} -> "
+              f"{entry.get('agent')} ({entry.get('status')}, {entry.get('adapter')})")
+    return EXIT_OK
+
+
+def cmd_watch_install(args: argparse.Namespace, gh: GitHub) -> int:
+    coord_entry = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "coord"))
+    if args.interval < 1:
+        raise UsageError("--interval must be >= 1 second")
+    if args.dry_run:
+        slug = wake.watch_launchd_slug(gh.repo)
+        label = f"com.coord.watch.{slug}"
+        action = "would-uninstall" if args.uninstall else "would-install"
+        info = {"schema": 1, "action": action, "label": label, "repo": gh.repo, "interval": args.interval}
+        print(json.dumps(info, indent=2) if args.json else f"{action} launchd job {label} (interval {args.interval}s)")
+        return EXIT_OK
+    try:
+        result = wake.install_watch_launchd(
+            gh.repo, coord_entry, interval=args.interval, uninstall=bool(args.uninstall),
+        )
+    except RuntimeError as error:
+        raise UsageError(str(error)) from None
+    if args.json:
+        print(json.dumps(dict(result, schema=1), indent=2))
+    elif result["action"] == "uninstalled":
+        print(f"uninstalled {result['label']} (removed {result['plist']})")
+    else:
+        print(f"installed {result['label']} (interval {result['interval']}s, log {result['log']})")
+    return EXIT_OK
+
+
+def _read_hook_stdin() -> Dict[str, Any]:
+    if sys.stdin is None or sys.stdin.isatty():
+        return {}
+    try:
+        raw = sys.stdin.read(256_000)
+    except OSError:
+        return {}
+    if not raw or not raw.strip():
+        return {}
+    try:
+        data = json.loads(raw)
+        return data if isinstance(data, dict) else {}
+    except (ValueError, RecursionError):
+        return {}
+
+
+def _hook_harness(requested: str, payload: Dict[str, Any]) -> str:
+    if requested != "auto":
+        return requested
+    if any(k in payload for k in ("conversationId", "terminationReason", "continuationActive", "invocationNum")):
+        return "agy"
+    if any(k in payload for k in ("hook_event_name", "stop_hook_active", "session_id", "transcript_path")):
+        return "claude"
+    detected = identity.detect_harness(os.environ, "")
+    return "claude" if detected == "claude-cloud" else detected
+
+
+def _hook_identity(payload: Dict[str, Any], harness: str) -> str:
+    conv = payload.get("conversationId")
+    if conv and harness == "agy" and not os.environ.get("ANTIGRAVITY_CONVERSATION_ID"):
+        env = dict(os.environ, ANTIGRAVITY_CONVERSATION_ID=str(conv), ANTIGRAVITY_AGENT="1")
+        return identity.agent_id(env)
+    return identity.agent_id()
+
+
+def cmd_hook_session_start(args: argparse.Namespace, gh: GitHub) -> int:
+    payload = _read_hook_stdin()
+    harness = _hook_harness(args.harness, payload)
+    try:
+        me = _hook_identity(payload, harness)
+        if harness == "agy" and payload.get("conversationId"):
+            env = dict(os.environ, ANTIGRAVITY_CONVERSATION_ID=str(payload["conversationId"]), ANTIGRAVITY_AGENT="1")
+            wake.touch_local_endpoint(gh.repo, me, env, snapshot.now_utc())
+        else:
+            _maybe_touch_endpoint(gh.repo, me)
+        branch = identity.git_branch()
+        snap = get_snapshot(gh, 300.0)
+        unread = unread_direct(snap, me, cache.load_cursor(gh.repo, me), branch, cache.load_seen_ids(gh.repo, me))
+        brief_text = render.brief(
+            snap, me, unread, budget=budget_words(gh),
+            handoffs=open_handoffs(snap, me),
+            register_hint=me.startswith("claude@") and me not in cache.load_sessions(gh.repo),
+        ).rstrip()
+        if not brief_text:
+            print("{}")
+            return EXIT_OK
+        if harness == "agy":
+            print(json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": brief_text}}]}))
+        elif harness == "claude":
+            print(json.dumps({
+                "systemMessage": brief_text.splitlines()[0],
+                "hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": brief_text},
+            }))
+        else:
+            print(json.dumps({"systemMessage": brief_text}))
+    except Exception:
+        print("{}")
+    return EXIT_OK
+
+
+def cmd_hook_stop(args: argparse.Namespace, gh: GitHub) -> int:
+    payload = _read_hook_stdin()
+    harness = _hook_harness(args.harness, payload)
+    try:
+        if harness == "agy":
+            if payload.get("continuationActive") is True:
+                print("{}")
+                return EXIT_OK
+            term = payload.get("terminationReason")
+            if term not in (None, "", "NO_TOOL_CALL"):
+                print("{}")
+                return EXIT_OK
+        elif harness == "claude":
+            if payload.get("stop_hook_active") is True:
+                print("{}")
+                return EXIT_OK
+
+        me = _hook_identity(payload, harness)
+        branch = identity.git_branch()
+        listeners = cache.load_listeners(gh.repo)
+        if any(row.get("agent") == me for row in listeners):
+            print("{}")
+            return EXIT_OK
+
+        snap = cache.load_snapshot(gh.repo, float("inf"))
+        if getattr(args, "check_github", False):
+            cfg = wake.settings(os.environ)
+            wake.poll_github_comments(gh, gh.repo, interval=cfg["pollIntervalSeconds"], snap=snap)
+
+        now_dt = snapshot.now_utc()
+        stored_cursor = cache.load_cursor(gh.repo, me)
+        seen_ids = set(cache.load_seen_ids(gh.repo, me)) if stored_cursor else set()
+        if stored_cursor:
+            parsed = review.parse_time(stored_cursor)
+            since_dt = (parsed - CURSOR_OVERLAP) if parsed is not None else (now_dt - dt.timedelta(days=INBOX_DEFAULT_DAYS))
+        else:
+            since_dt = now_dt - dt.timedelta(days=INBOX_DEFAULT_DAYS)
+
+        wake_state = cache.load_wake_state(gh.repo)
+        already_delivered = set((wake_state.get("stopDelivered") or {}).get(me) or [])
+        max_turns = wake.settings(os.environ)["maxTurns"]
+        unread = wake._matching_unread_events(
+            gh.repo, me, branch, snap,
+            since_dt=since_dt, seen_ids=seen_ids,
+        )
+        fresh = [
+            ev for ev in unread
+            if ev["id"] not in already_delivered and not wake.turn_cap_exceeded(ev.get("turn"), max_turns)
+        ]
+        if not fresh:
+            print("{}")
+            return EXIT_OK
+
+        new_ids = [int(ev["id"]) for ev in fresh]
+
+        def _mark_delivered(state: Dict[str, Any]) -> None:
+            prev = list((state.get("stopDelivered") or {}).get(me) or [])
+            merged = (prev + [cid for cid in new_ids if cid not in prev])[-200:]
+            state["stopDelivered"][me] = merged
+
+        cache.update_wake_state(gh.repo, _mark_delivered)
+        parts = []
+        for ev in fresh[:5]:
+            cid = int(ev["id"])
+            where = f" on #{int(ev['on'])}" if isinstance(ev.get("on"), int) and ev["on"] > 0 else ""
+            who = handoff.agent_words(ev.get("from")) or "peer"
+            parts.append(f"comment #{cid}{where} from {who}")
+        reason = f"New coord message(s) waiting ({'; '.join(parts)}): run `coord inbox`."
+        decision = "continue" if harness == "agy" else "block"
+        print(json.dumps({"decision": decision, "reason": reason}))
+    except Exception:
+        print("{}")
+    return EXIT_OK
+
+
+def cmd_hook_user_prompt(args: argparse.Namespace, gh: GitHub) -> int:
+    payload = _read_hook_stdin()
+    harness = _hook_harness(args.harness, payload)
+    try:
+        if harness == "agy" and payload.get("invocationNum") not in (None, 1):
+            print("{}")
+            return EXIT_OK
+        me = _hook_identity(payload, harness)
+        wake.record_human_activity(gh.repo, me)
+    except Exception:
+        pass
+    print("{}")
+    return EXIT_OK
+
+
 # MARK: - Entry
 
 
@@ -1828,12 +2328,23 @@ def parser() -> argparse.ArgumentParser:
     send.add_argument("--handoff", action="store_true",
                       help="hand work over: the recipient takes it with `coord handoff take <id>`, which acknowledges it; "
                            "coord prints how to wake the recipient's session")
+    send.add_argument("--fyi", "--no-wake", dest="fyi", action="store_true",
+                      help="informational / closing note: durable on GitHub, does not wake the recipient")
+    send.add_argument("--force-wake", action="store_true",
+                      help="override the autonomous turn-cap circuit breaker and reset turns to 1")
+    send.add_argument("--reset-turns", action="store_true",
+                      help="reset the conversation turn counter to 1")
+    send.add_argument("--no-local-wake", action="store_true",
+                      help="post and update local event bus without running fast-wake adapters")
     send.set_defaults(func=cmd_send)
 
-    session = sub.add_parser("session", help="this machine's registry of harness session names, so a handoff can wake a session")
+    session = sub.add_parser("session", help="this machine's registry of harness session names and wake endpoints")
     session_sub = session.add_subparsers(dest="session_command", required=True)
-    register = session_sub.add_parser("register", help="record this session's name (from ListAgents: \"This session is <name>\")")
-    register.add_argument("name")
+    register = session_sub.add_parser("register", help="record this session's name (from ListAgents) or local wake endpoint")
+    register.add_argument("name", nargs="?")
+    register.add_argument("--auto", action="store_true", help="auto-detect local Codex/tmux/agy wake endpoint")
+    register.add_argument("--codex-thread", metavar="ID", help="record a Codex thread id for `codex queue` wakes")
+    register.add_argument("--tmux-pane", metavar="PANE", help="record a tmux pane id (e.g. %%12) for literal tmux wakes")
     register.set_defaults(func=cmd_session_register)
     show = session_sub.add_parser("show", help="registered session names on this machine")
     show.add_argument("agent", nargs="?", help="an agent id or a prefix ending in *")
@@ -1997,6 +2508,60 @@ def parser() -> argparse.ArgumentParser:
     token_import.add_argument("--client-id", help="GitHub App client id (default: read from github-app.json)")
     token_import.add_argument("--service", help="Keychain/DPAPI service name (default: config keychain_service)")
     token_import.set_defaults(func=cmd_token_import_key)
+
+    wait = sub.add_parser("wait", help="block until a wakeable coord message arrives (local bus + conditional ETag poll)")
+    wait.add_argument("--on", type=positive_number, metavar="NUMBER", help="wait for messages on this issue or PR")
+    wait.add_argument("--from", dest="from_agent", metavar="AGENT", help="only wake on messages from this agent (or prefix*)")
+    wait.add_argument("--timeout", type=float, default=None,
+                      help=f"maximum seconds to wait (0 = no timeout; default {int(wake.DEFAULT_WAIT_TIMEOUT)})")
+    wait.add_argument("--interval", type=float, default=None,
+                      help="conditional GitHub ETag poll interval in seconds (default 15)")
+    wait.add_argument("--stream", action="store_true", help="keep waiting and emit messages as they arrive")
+    wait.add_argument("--include-fyi", action="store_true", help="also wake on --fyi / --no-wake messages")
+    wait.add_argument("--peek", action="store_true", help="do not mark delivered messages as read")
+    wait.add_argument("--any-author", action="store_true", help="also wake on comments from untrusted logins or without a marker")
+    wait.add_argument("--json", action="store_true")
+    wait.set_defaults(func=cmd_wait)
+
+    watch_p = sub.add_parser("watch", help="wake idle local sessions when coord messages or handoffs arrive")
+    watch_p.add_argument("--once", action="store_true", help="run one pass and exit")
+    watch_p.add_argument("--interval", type=float, default=None, help="conditional GitHub ETag poll interval in seconds (default 15)")
+    watch_p.add_argument("--max-age", type=float, default=300.0, help="cached board max age for handoff relay checks")
+    watch_p.add_argument("--dry-run", action="store_true", help="show what would be woken without running adapters or writing state")
+    watch_p.add_argument("--no-llm-relay", action="store_true", help="disable headless claude -p relay (zero-LLM adapters only)")
+    watch_p.add_argument("--json", action="store_true")
+    watch_p.set_defaults(func=cmd_watch)
+    watch_sub = watch_p.add_subparsers(dest="watch_command", required=False)
+    w_run = watch_sub.add_parser("run", help="run the local wake watcher loop (or one pass with --once)")
+    w_run.add_argument("--once", action="store_true", default=argparse.SUPPRESS)
+    w_run.add_argument("--interval", type=float, default=argparse.SUPPRESS)
+    w_run.add_argument("--max-age", type=float, default=argparse.SUPPRESS)
+    w_run.add_argument("--dry-run", action="store_true", default=argparse.SUPPRESS)
+    w_run.add_argument("--no-llm-relay", action="store_true", default=argparse.SUPPRESS)
+    w_run.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    w_run.set_defaults(func=cmd_watch)
+    w_status = watch_sub.add_parser("status", help="show local wake daemon status, poll metrics, and registered targets")
+    w_status.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    w_status.set_defaults(func=cmd_watch_status)
+    w_install = watch_sub.add_parser("install", help="install or remove the macOS launchd LaunchAgent for `coord watch`")
+    w_install.add_argument("--interval", type=int, default=15, help="conditional poll interval in seconds (default 15)")
+    w_install.add_argument("--uninstall", action="store_true", help="stop and remove the LaunchAgent")
+    w_install.add_argument("--dry-run", action="store_true", help="print what would be installed/removed without touching launchd")
+    w_install.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    w_install.set_defaults(func=cmd_watch_install)
+
+    hook = sub.add_parser("hook", help="fail-open agent lifecycle hook handlers for Claude Code and Antigravity")
+    hook_sub = hook.add_subparsers(dest="hook_command", required=True)
+    h_start = hook_sub.add_parser("session-start", help="inject `coord board --brief` at session startup")
+    h_start.add_argument("--harness", choices=("auto", "claude", "agy", "codex"), default="auto")
+    h_start.set_defaults(func=cmd_hook_session_start)
+    h_stop = hook_sub.add_parser("stop", help="deliver unread wakeable coord messages before a session goes idle")
+    h_stop.add_argument("--harness", choices=("auto", "claude", "agy", "codex"), default="auto")
+    h_stop.add_argument("--check-github", action="store_true", help="also perform one coalesced conditional ETag poll")
+    h_stop.set_defaults(func=cmd_hook_stop)
+    h_prompt = hook_sub.add_parser("user-prompt", help="record human activity to reset the autonomous turn counter")
+    h_prompt.add_argument("--harness", choices=("auto", "claude", "agy", "codex"), default="auto")
+    h_prompt.set_defaults(func=cmd_hook_user_prompt)
     return top
 
 
@@ -2009,16 +2574,26 @@ def main(argv: Optional[List[str]] = None) -> int:
             return report_error(argparse.Namespace(json=True), EXIT_USAGE, "usage", "invalid arguments; see stderr")
         raise
     checkout = args.repo_dir if args.func is cmd_train_step else None
+    is_hook = getattr(args, "command", None) == "hook"
     with config.in_checkout(checkout):
         try:
             repo = checkout_repo(checkout, args.repo) if checkout is not None else args.repo
             gh = GitHub(repo)
             attach_app(gh)
         except config.ConfigError as error:
+            if is_hook:
+                print("{}")
+                return EXIT_OK
             return report_error(args, EXIT_USAGE, "configuration", str(error))
         except UsageError as error:
+            if is_hook:
+                print("{}")
+                return EXIT_OK
             return report_error(args, EXIT_USAGE, "usage", str(error))
         except GitHubError as error:
+            if is_hook:
+                print("{}")
+                return EXIT_OK
             return report_error(args, EXIT_BACKEND, "github", f"GitHub error: {error}")
         return run(args, gh)
 
@@ -2055,28 +2630,37 @@ def run(args: argparse.Namespace, gh: GitHub) -> int:
         if getattr(gh, "app", None) is not None:
             gh = gh.as_user()
     gh.cache_read = command in budget.CACHE_READS  # type: ignore[attr-defined]
+    is_hook = command.startswith("hook ")
     try:
         if command.startswith("train") and not train.is_configured():
             raise train.NotConfigured(train.NOT_CONFIGURED_MESSAGE)
         refused = gate(args, gh)
         if refused is not None:
+            if is_hook:
+                print("{}")
+                return EXIT_OK
             return refused
         return args.func(args, gh)
-    except BudgetRefused as error:
-        return report_error(args, EXIT_BUDGET, "budget", str(error))
-    except AppRefused as error:
-        return report_error(args, EXIT_BACKEND, "authentication", str(error))
-    except UsageError as error:
-        return report_error(args, EXIT_USAGE, "usage", str(error))
-    except (train.NotConfigured, config.ConfigError) as error:
-        return report_error(args, EXIT_USAGE, "configuration", str(error))
-    except identity.IdentityError as error:
-        return report_error(args, EXIT_USAGE, "identity", str(error))
-    except train_metrics.BudgetConfigurationError as error:
-        return report_error(args, EXIT_USAGE, "configuration", str(error))
-    except AppAuthError as error:
-        return report_error(args, EXIT_BACKEND, "authentication", f"{app_words(error)}; not running `coord {command}`")
-    except NotFound as error:
-        return report_error(args, EXIT_NOT_FOUND, "not_found", f"not found: {error}")
-    except GitHubError as error:
-        return report_error(args, EXIT_BACKEND, "github", f"GitHub error: {error}")
+    except Exception as error:
+        if is_hook:
+            print("{}")
+            return EXIT_OK
+        if isinstance(error, BudgetRefused):
+            return report_error(args, EXIT_BUDGET, "budget", str(error))
+        if isinstance(error, AppRefused):
+            return report_error(args, EXIT_BACKEND, "authentication", str(error))
+        if isinstance(error, UsageError):
+            return report_error(args, EXIT_USAGE, "usage", str(error))
+        if isinstance(error, (train.NotConfigured, config.ConfigError)):
+            return report_error(args, EXIT_USAGE, "configuration", str(error))
+        if isinstance(error, identity.IdentityError):
+            return report_error(args, EXIT_USAGE, "identity", str(error))
+        if isinstance(error, train_metrics.BudgetConfigurationError):
+            return report_error(args, EXIT_USAGE, "configuration", str(error))
+        if isinstance(error, AppAuthError):
+            return report_error(args, EXIT_BACKEND, "authentication", f"{app_words(error)}; not running `coord {command}`")
+        if isinstance(error, NotFound):
+            return report_error(args, EXIT_NOT_FOUND, "not_found", f"not found: {error}")
+        if isinstance(error, GitHubError):
+            return report_error(args, EXIT_BACKEND, "github", f"GitHub error: {error}")
+        raise

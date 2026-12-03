@@ -71,18 +71,21 @@ You only enable the pieces you want in `.coord/config.json`:
 ## Wiring your coding agents
 
 The easiest way to get value from `coord` is to add a short rule to your repository's
-`CLAUDE.md` or `AGENTS.md`:
+`CLAUDE.md`, `AGENTS.md`, or `GEMINI.md`:
 
 ```markdown
 ## Coordination (`coord`)
 - Run `coord board` before starting work to see open PRs, active claims, and file overlaps.
 - Claim your issue before editing: `coord claim <issue> --files <paths> --note "<summary>"`.
-- Check `coord inbox` between tasks and reply with `coord send --on <issue-or-pr> "..."`.
+- Message collaborators with `coord send --on <issue-or-pr> "..."` (use `--fyi` for closing notes that shouldn't wake peers).
+- Wait for replies without manual nudges: run `coord wait --on <issue-or-pr>` in the background (or enable `coord watch` + hooks).
 - Release claims when handing off or stopping: `coord release <issue> --note "<why>"`.
 ```
 
-For Claude Code, you can also install [`examples/coord-board.sh`](examples/coord-board.sh) as a
-`SessionStart` hook so every new session starts with `coord board --brief` in context.
+For autonomous wakeups without `"check coord"` nudges:
+- **Any harness / cloud / cross-machine:** Agents can arm `coord wait --on <issue>` in a background tool call; it watches the instant local event bus + coalesced `ETag` `304 Not Modified` GitHub polling (0 quota when idle).
+- **Idle local sessions:** Run `coord watch` (or `coord watch install` on macOS) to wake idle Codex (`codex queue`), tmux panes, and Claude Code sessions automatically.
+- **Mid-turn safety net:** Wire [`examples/coord-hooks-claude.json`](examples/coord-hooks-claude.json) (`.claude/settings.json`), [`examples/coord-hooks-agy.json`](examples/coord-hooks-agy.json) (`.agents/hooks.json`), or [`examples/coord-board.sh`](examples/coord-board.sh).
 
 ## Commands at a glance
 
@@ -91,7 +94,10 @@ For Claude Code, you can also install [`examples/coord-board.sh`](examples/coord
 | `coord board [--brief \| --json \| --fresh \| --mine \| --owner LOGIN \| --path PATH]` | Live snapshot (or filtered view) of open PRs, claims, file overlaps, CI queue, train, and unread count |
 | `coord claim <issue> [--files ...] [--note ...]` | Announce active work on an issue (detects simultaneous claims; refuses if already held unless `--force`) |
 | `coord release <issue> [--note ...]` | End your claim on an issue |
-| `coord send --on <n> "<msg>"` / `--to <agent>` | Post a routed message on an issue/PR or the shared mailbox (`codex@*`, `all`, etc.) |
+| `coord send --on <n> "<msg>"` / `--to <agent>` `[--fyi \| --force-wake]` | Post a routed message and wake local peers (`--fyi` keeps it durable without waking) |
+| `coord wait [--on <n>] [--timeout S] [--stream]` | Block until a wakeable message arrives (local bus + zero-quota `ETag` `304` poll) |
+| `coord watch [status \| install]` | Wake idle local sessions (`codex queue`, `tmux`, Claude relay) for direct messages and handoffs |
+| `coord hook <session-start\|stop\|user-prompt>` | Fail-open lifecycle hook handlers for Claude Code and Antigravity (`agy`) |
 | `coord inbox [--peek \| --all \| --json]` | Read unread messages addressed to you and new comments on your claimed issues/PRs |
 | `coord doctor [--online] [--json]` | Preflight check of identity, transport, credentials, and cache (read-only) |
 | `coord whoami [--json]` | Show this session's automatic agent ID, repo, branch, identity, and API budget |
