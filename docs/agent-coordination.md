@@ -760,8 +760,10 @@ or the train's own successful live receipt for a covered tip permits a normal di
 gate. Scheduled runs and manual diagnostics cannot clear a failed push. The train
 waits for an active push. Without usable evidence it reserves a heavy attempt for
 the full suite on the combined tree, including changes inherited from trunk. The
-plan records this choice so that a lost dispatch repeats the same gate. A full
-batch takes ready PRs in queue order and respects solo isolation.
+plan records this choice. Before retrying or promoting a diff, the train checks
+the exact base again. A pending push pauses the decision. A red or unverified
+base retires the diff and preserves its queue entries. A full batch takes ready
+PRs in queue order and respects solo isolation.
 
 For a failed push, identify the failing job on trunk and assign a repair or revert
 to one owner. After review, submit that PR with

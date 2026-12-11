@@ -101,6 +101,47 @@ class RecoveryTests(unittest.TestCase):
         _, _, plan = self.build("changed")
         self.assertEqual(plan["coverage"], "verified")
 
+    def test_green_diff_waits_for_a_new_pending_push_before_promoting(self):
+        self.main_run("success")
+        name, tip, _ = self.build("changed")
+        self.git.run_on(self.fake, name, tip, conclusion="success")
+        self.fake.main_runs[0].update(status="in_progress", conclusion=None)
+        self.git.step(self.fake).run()
+        self.assertFalse(self.fake.writes)
+        self.fake.main_runs[0].update(status="completed", conclusion="success")
+        self.git.step(self.fake).run()
+        self.assertIn(("PATCH", "repos/{repo}/git/refs/heads/main", {"sha": tip, "force": False}), self.fake.writes)
+
+    def test_green_diff_cannot_cover_a_new_red_push_even_with_an_older_receipt(self):
+        self.main_run("success")
+        name, tip, _ = self.build("changed")
+        self.git.run_on(self.fake, name, tip, conclusion="success")
+        self.fake.main_runs[0]["conclusion"] = "failure"
+        self.fake.add_job(200, "Android")
+        with mock.patch.object(base.train_step.Step, "proven_tip", return_value=True):
+            self.git.step(self.fake).run()
+        self.assertEqual(self.fake.posted("rebuilt"), [1])
+        self.assertIn(("DELETE", f"repos/{{repo}}/git/refs/heads/{name}", None), self.fake.writes)
+        self.assertFalse(any(method == "PATCH" or "/labels" in path for method, path, _ in self.fake.writes))
+
+    def test_diff_losing_coverage_neither_redispatches_nor_spends_a_retry(self):
+        self.main_run("success")
+        name, tip, _ = self.build("changed")
+        self.fake.main_runs.clear()
+        self.git.step(self.fake, now=snapshot.now_utc() + dt.timedelta(hours=1)).run()
+        self.assertEqual(self.fake.posted("rebuilt"), [1])
+        self.assertFalse(any(workflow == "ci.yml" for workflow, _, _ in self.fake.dispatched))
+
+    def test_diff_cannot_retry_on_a_red_base(self):
+        self.main_run("success")
+        name, tip, _ = self.build("changed")
+        self.git.run_on(self.fake, name, tip, conclusion="failure")
+        self.fake.add_job(77, "Android")
+        self.fake.main_runs[0]["conclusion"] = "failure"
+        self.git.step(self.fake).run()
+        self.assertEqual(self.fake.posted("rebuilt"), [1])
+        self.assertFalse(any("/labels" in path or "/actions/runs" in path for _, path, _ in self.fake.writes))
+
     def test_unproven_main_takes_heavy_budget_and_redispatch_keeps_the_full_gate(self):
         self.main_run("cancelled")
         step = self.git.step(self.fake)

@@ -259,6 +259,22 @@ class Step:
                 return True
         return False
 
+    def covered_base(self, main: str, state: Dict[str, Any]) -> bool:
+        # A live push verdict takes precedence over any earlier promotion.
+        return state.get("conclusion") == "success" or (not state and self.proven_tip(main))
+
+    def recheck_diff_base(self, name: str, main: str, state: Dict[str, Any]) -> bool:
+        """A push may register or rerun after we admitted a diff on this SHA."""
+        if state.get("pending"):
+            self.note(f"{name}: waiting for main CI to confirm the base of the diff")
+            return False
+        if self.covered_base(main, state):
+            return True
+        self.note(f"{name}: main {main[:9]} no longer has verified coverage; rebuilding")
+        self.record_outcome("rebuilt", f"Merge train: the base of `{name}` lost coverage. Recheck the queue.")
+        self.delete_branch(name)
+        return False
+
     def gate_inputs(self, plan: Dict[str, Any]) -> Optional[Dict[str, str]]:
         # Use the frozen input even after a lost dispatch. A repair must never
         # silently fall back to a diff against the very base it needs to repair.
@@ -840,14 +856,19 @@ class Step:
         # A just-pushed main may have registered its CI after this batch
         # started. Wait for attribution before spending retries or dropping a PR.
         main_state = None
-        if failed_details and plan.get("coverage") and not plan.get("repair"):
+        if failed_details and plan.get("coverage") == "full" and not plan.get("repair"):
             main_state = self.main_ci(main)
             if main_state.get("pending"):
                 self.note(f"{name}: waiting for main CI before attributing the failure")
                 return
-            if plan["coverage"] == "full" and not main_state and failure == train.COMPILE:
+            if not main_state and failure == train.COMPILE:
                 failure = train.REAL  # an unproven base gets the normal diagnostic retry
         action = train.run_action(run, len(members), failure)
+        verified_diff = plan.get("coverage") == "verified"
+        if verified_diff and action not in ("wait", "merge"):
+            main_state = self.main_ci(main)
+            if not self.recheck_diff_base(name, main, main_state):
+                return
         if action == "dispatch":
             others = self.runs_at(name, tip)
             if others:
@@ -993,6 +1014,8 @@ class Step:
                     self.notify_held(pr, pr["head"], hold, reason)
                 return
         if self.mode == "live":
+            if verified_diff and not self.recheck_diff_base(name, main, self.main_ci(main)):
+                return
             try:
                 self.ref_writer.rest(f"repos/{{repo}}/git/refs/heads/{self.main_branch}", method="PATCH", body={"sha": tip, "force": False})
             except GitHubError as error:
@@ -1090,7 +1113,7 @@ class Step:
         elif recovery and main_state.get("pending"):
             self.note(f"main {main[:9]} push CI is pending; waiting for its verdict")
             return
-        full = recovery and (red or (main_state.get("conclusion") != "success" and not self.proven_tip(main)))
+        full = recovery and not self.covered_base(main, main_state)
         if full and not repair:
             # Recovery costs the same full gate for every PR. Preserve FIFO and
             # solo isolation without spending an overtake on a nominal light batch.
