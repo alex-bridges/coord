@@ -111,6 +111,11 @@ Full example (all optional features enabled; adjust names and paths to your repo
 ```
 
 - `ci_lanes`: passed as the `lanes` input when dispatching `ci_workflow` (omit if your CI workflow takes no `workflow_dispatch` inputs).
+- Set `ci_recovery_lanes` to `"all"` only if your CI workflow accepts `lanes=all`
+  and runs every required check, including checks nested inside jobs. This enables
+  [base verification and standalone repairs](agent-coordination.md#recovering-a-broken-base).
+  Configure a trusted app login if your app posts queue records. Wake the train
+  on pushes to trunk and again at push CI completion. Keep a scheduled backstop.
 - `verdict_job` / `wake_job`: optional aggregate jobs in your CI workflow excluded when diagnosing which underlying job failed.
 - `ignored_check_prefixes`: optional status/check prefixes (e.g. legacy external CI) to ignore in PR CI readiness.
 

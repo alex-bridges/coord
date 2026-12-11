@@ -195,6 +195,33 @@ class ReceiptAndReportTests(unittest.TestCase):
         self.assertEqual((total["minutes"], total["missingJobs"], total["complete"]), (25, 1, False))
         self.assertFalse(metrics.job_minutes([])["complete"])
 
+    def test_carried_forward_jobs_with_fresh_ids_count_once_but_retries_and_parallel_jobs_count(self):
+        original = job(1, 0, 10, name="compile", run_id=70, run_attempt=1, runner_id=5)
+        jobs = [original, dict(original, id=2, run_attempt=2),  # new ID, old interval
+                job(3, 15, 19, name="compile", run_id=70, run_attempt=2, runner_id=5),
+                dict(original, id=4, runner_id=6), dict(original, id=5, name="test", runner_name="other")]
+        result = metrics.job_minutes(jobs)
+        self.assertEqual((result["measuredJobs"], result["minutes"]), (4, 34))
+        self.assertEqual(result["byJob"], {"compile": 24, "test": 10})
+
+    def test_job_costs_pool_real_executions_and_plan_from_successful_samples_only(self):
+        first = job(1, 0, 8, name="build", run_attempt=1)
+        gh = FakeGitHub([run(1, count=2), run(2)], jobs={
+            1: [first, dict(first, id=2, run_attempt=2), job(3, 8, 9, name="test", conclusion="failure"),
+                job(4, 10, 16, name="test", run_attempt=2), job(5, 16, 17, name="check", conclusion="cancelled")],
+            2: [job(6, 0, 12, name="build"), job(7, 12, 40, name="deploy", runner=None,
+                                                     runner_id=0, conclusion="cancelled")]})
+        report = metrics.report(gh, now=NOW)
+        self.assertEqual(gh.calls, 4)
+        totals = report["totals"]
+        self.assertEqual(totals["measuredRunnerMinutes"], 28, "unassigned queue wait is excluded")
+        self.assertEqual(totals["jobCosts"], {
+            "build": {"minutes": 20, "successSamples": 2, "medianSuccessMinutes": 10},
+            "test": {"minutes": 7, "successSamples": 1, "medianSuccessMinutes": 6},
+            "check": {"minutes": 1, "successSamples": 0, "medianSuccessMinutes": None}})
+        self.assertEqual(report["coverage"]["completeTimings"], 1)
+        self.assertIn("build  20.0 min total, median 10.0 min (2 successes)", metrics.render(report))
+
     def test_report_joins_receipts_and_exposes_real_cost_and_event_counts(self):
         records = [event("testing"), event("split"), event("split"),
                    event("held", head=HEAD, hold="needs-owner"), event("held", head=HEAD, hold="needs-owner"),

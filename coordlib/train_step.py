@@ -36,7 +36,7 @@ import urllib.parse
 import uuid
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from . import marker, review, snapshot, train, train_metrics
+from . import config, marker, review, snapshot, train, train_metrics
 from .gh import AppAuthError, GitHub, GitHubError, NotFound
 
 BOT_NAME = "github-actions[bot]"
@@ -121,6 +121,7 @@ class Step:
         self._main_branch: Optional[str] = None
         self.ref_writer = gh  # who pushes, moves, deletes and re-reads the refs of the batch at hand
         self.closed_batch = False
+        self.retiring = False
         self.lines: List[str] = []
         self._labels_ready = False
         self._receipt: Optional[Dict[str, Any]] = None
@@ -223,21 +224,63 @@ class Step:
             self.note(f"{batch}: could not record {event} receipt ({error})")
 
     def main_ci(self, main: str) -> Dict[str, Any]:
-        """The newest finished ci.yml run at main's exact commit: {conclusion, failed, url}.
-
-        {} when main's commit has no finished run yet (a hand merge whose run is still
-        queued): unknown is not red, so it does not stop the train.
-        """
+        """A green scheduled subset or manual diagnostic cannot clear a failed push."""
         branch = urllib.parse.quote(self.main_branch, safe="")
         pages = self.gh.rest_paginated(
-            f"repos/{{repo}}/actions/workflows/{train.ci_workflow()}/runs?head_sha={main}&branch={branch}&per_page=20")
+            f"repos/{{repo}}/actions/workflows/{train.ci_workflow()}/runs?head_sha={main}&branch={branch}&event=push&per_page=20")
         runs = [r for page in pages for r in page.get("workflow_runs", [])
-                if r.get("status") == "completed" and r.get("conclusion") in ("success", "failure")]
+                if r.get("event") == "push" and r.get("head_sha") == main and r.get("head_branch") == self.main_branch
+                and (r.get("status") != "completed" or r.get("conclusion") in ("failure", "success"))]
         if not runs:
             return {}
         newest = max(runs, key=lambda r: r["id"])
-        failed = self.failed_jobs(newest["id"]) if newest["conclusion"] == "failure" else []
-        return {"conclusion": newest["conclusion"], "failed": failed, "url": newest.get("html_url")}
+        if newest.get("status") != "completed":
+            return {"pending": True}
+        failed = self.failed_jobs(newest["id"]) if newest.get("conclusion") == "failure" else []
+        return {"conclusion": newest.get("conclusion"), "failed": failed, "url": newest.get("html_url")}
+
+    def proven_tip(self, main: str) -> bool:
+        """A train fast-forward often triggers no push CI. Require a trusted successful
+        merge receipt at this exact tip from a train that enforced base coverage."""
+        plan = train.read_plan(self.git.out("log", "-1", "--format=%B", main))
+        if not plan or not plan.get("coverage"):
+            return False
+        number = plan["members"][0]["pr"]
+        for comment in self.gh.rest_paginated(f"repos/{{repo}}/issues/{number}/comments?per_page=100"):
+            payload = marker.decode(comment.get("body")) or {}
+            if not self.own_record(comment, payload) or payload.get("event") != "merged":
+                continue
+            receipt = payload.get("receipt") or {}
+            if not train.valid_plan(receipt) or receipt.get("tip") != main or receipt["batch"] != plan["batch"]:
+                continue
+            run = receipt.get("run") or {}
+            if (payload.get("mode") == "live" and receipt.get("coverage") in ("verified", "full")
+                    and run.get("status") == "completed" and run.get("conclusion") == "success"):
+                return True
+        return False
+
+    def covered_base(self, main: str, state: Dict[str, Any]) -> bool:
+        # A live push verdict takes precedence over any earlier promotion.
+        return state.get("conclusion") == "success" or (not state and self.proven_tip(main))
+
+    def recheck_diff_base(self, name: str, main: str, state: Dict[str, Any]) -> bool:
+        """A push may register or rerun after we admitted a diff on this SHA."""
+        if state.get("pending"):
+            self.note(f"{name}: waiting for main CI to confirm the base of the diff")
+            return False
+        if self.covered_base(main, state):
+            return True
+        self.note(f"{name}: main {main[:9]} no longer has verified coverage; rebuilding")
+        self.record_outcome("rebuilt", f"Merge train: the base of `{name}` lost coverage. Recheck the queue.")
+        self.delete_branch(name)
+        return False
+
+    def gate_inputs(self, plan: Dict[str, Any]) -> Optional[Dict[str, str]]:
+        # Use the frozen input even after a lost dispatch. A repair must never
+        # silently fall back to a diff against the very base it needs to repair.
+        if plan.get("coverage") == "full":
+            return {"lanes": plan["recoveryLanes"]}
+        return train.ci_dispatch_inputs()
 
     def settle(self, name: str, tip: str, run: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
         """Give a batch run that is only finishing its bookkeeping time to be marked done.
@@ -367,6 +410,10 @@ class Step:
             if payload.get("kind") == "train-add":
                 latest = {"at": comment.get("created_at"), "head": payload.get("head"), "agent": payload.get("agent"),
                           "fallback": payload.get("fallback")}
+                author = snapshot.comment_author(comment)
+                pr["repair"] = (payload.get("repair") is True and payload.get("head") == pr.get("head")
+                                and (snapshot.trusted_attestation(author, self.gh.repo)
+                                     or snapshot.trusted_app_author(author)))
                 add_heads.append(payload.get("head"))
                 pr["overtakenBy"] = None  # a new queue entry: its own one overtake
             elif payload.get("kind") in snapshot.HEAD_RECORDS:
@@ -621,17 +668,22 @@ class Step:
             comments = self.gh.rest_paginated(f"repos/{{repo}}/issues/{number}/comments?per_page=100")
         except NotFound:
             return False
+        built = False
+        self.retiring = False
         for comment in comments:
             payload = marker.decode(comment.get("body")) or {}
             if payload.get("pr") != number or payload.get("batch") != name or not self.own_record(comment, payload):
                 continue
+            receipt = payload.get("receipt")
             if payload.get("event") == "testing" and payload.get("tip") == tip:
-                return True
-            if payload.get("event") == "ci-requested" and isinstance(payload.get("request"), dict) \
-                    and payload["request"].get("action") == "dispatch" and isinstance(payload.get("receipt"), dict) \
-                    and payload["receipt"].get("tip") == tip:
-                return True
-        return False
+                built = True
+            if isinstance(receipt, dict) and receipt.get("tip") == tip:
+                if payload.get("event") == "rebuilt":
+                    self.retiring = True
+                if (payload.get("event") == "ci-requested" and isinstance(payload.get("request"), dict)
+                        and payload["request"].get("action") == "dispatch"):
+                    built = True
+        return built
 
     def wake_next(self) -> None:
         """A batch just ended (merged, ejected, split, abandoned): start the next step now
@@ -726,6 +778,45 @@ class Step:
             except GitHubError as error:
                 self.note(f"#{number}: could not close #{issue} ({str(error)[:120]}); left for a person")
 
+    def retire_obsolete(self, name: str, main: str, base: str, members: List[Dict[str, Any]],
+                        prs: Dict[int, Dict[str, Any]], run: Optional[Dict[str, Any]]) -> bool:
+        """A stale result can neither promote nor incriminate a new queue entry.
+        Called only after validating the build, its git chain and interrupted promotion."""
+        reason = ""
+        if self.retiring:
+            reason = "retirement already recorded"
+        elif main != base:
+            reason = f"main moved from {base[:9]} to {main[:9]}"
+        else:
+            for member in members:
+                number = member["pr"]
+                pr = prs.get(number)
+                if not pr or train.TRAIN_LABEL not in pr["labels"]:
+                    reason = f"#{number} left the queue"
+                elif pr["head"] != member["sha"]:
+                    reason = f"#{number} moved to a different head"
+                elif pr.get("isDraft") or pr.get("base") != self.main_branch:
+                    reason = f"#{number} is now a draft or targets another branch"
+                if reason:
+                    break
+        if not reason:
+            return False
+        self.note(f"{name}: {reason}; retiring the obsolete batch")
+        # Persist before cancellation. A failed write keeps the ref and active
+        # gate together for the next step. Never cancel manual diagnostics.
+        first = members[0]["pr"]
+        if not self.retiring:
+            self.comment(first, f"Merge train: retiring `{name}` because {reason}. Recheck the queue on the new base.",
+                         "rebuilt", batch=name, run=(run or {}).get("id"))
+        if run and run.get("status") != "completed":
+            try:
+                self.gh.rest(f"repos/{{repo}}/actions/runs/{run['id']}/cancel", method="POST")
+            except GitHubError as error:
+                self.note(f"{name}: cancellation not confirmed ({error}); keeping the ref to retry")
+                return True
+        self.delete_branch(name)
+        return True
+
     def advance(self, name: str, tip: str, main: str, prs: Dict[int, Dict[str, Any]],
                 base: Optional[str], members: List[Dict[str, Any]]) -> None:
         if not self.valid_batch_chain(base, members, tip):
@@ -755,11 +846,29 @@ class Step:
             self.note(f"{name} ({numbers}): main already contains {tip[:9]}; finishing the clean-up")
             self.finish(name, tip, members, prs, run)
             return
+        if self.mode == "live" and (self.retiring or not run or run.get("conclusion") != "success"):
+            if self.retire_obsolete(name, main, base, members, prs, run):
+                return
         failed_details: List[Dict[str, Any]] = []
         if run is not None and run.get("status") == "completed" and run.get("conclusion") in ("failure", "cancelled", "timed_out"):
             failed_details = self.failed_jobs(run["id"], details=True)
         failure = train.classify(failed_details)
+        # A just-pushed main may have registered its CI after this batch
+        # started. Wait for attribution before spending retries or dropping a PR.
+        main_state = None
+        if failed_details and plan.get("coverage") == "full" and not plan.get("repair"):
+            main_state = self.main_ci(main)
+            if main_state.get("pending"):
+                self.note(f"{name}: waiting for main CI before attributing the failure")
+                return
+            if not main_state and failure == train.COMPILE:
+                failure = train.REAL  # an unproven base gets the normal diagnostic retry
         action = train.run_action(run, len(members), failure)
+        verified_diff = plan.get("coverage") == "verified"
+        if verified_diff and action not in ("wait", "merge"):
+            main_state = self.main_ci(main)
+            if not self.recheck_diff_base(name, main, main_state):
+                return
         if action == "dispatch":
             others = self.runs_at(name, tip)
             if others:
@@ -776,7 +885,7 @@ class Step:
                 return
             if not self.request_ci("redispatch"):
                 return
-            self.gh.dispatch_workflow(train.ci_workflow(), name, train.ci_dispatch_inputs())
+            self.gh.dispatch_workflow(train.ci_workflow(), name, self.gate_inputs(plan))
             self.note(f"{name} ({numbers}): no CI run at {tip[:9]} at all (the dispatch was lost); dispatched once more")
             return
         url = run["html_url"]
@@ -830,11 +939,12 @@ class Step:
             failed = self.failed_jobs(run["id"])
             lanes = [job for job in failed if job not in train.final_jobs()]  # the aggregate verdict adds nothing
             jobs = ", ".join((lanes or failed)[:5]) or "see the run"
-            main_state = self.main_ci(main)
+            if main_state is None:
+                main_state = self.main_ci(main)
             # Lane jobs only: the aggregate verdict is red whenever anything is, so it
             # would always look "shared" between two red runs.
             shared = sorted((set(failed) & set(main_state.get("failed") or [])) - set(train.final_jobs()))
-            if shared:
+            if shared and not plan.get("repair"):
                 # Red on main too: not these PRs' fault. Removing them one by one would
                 # empty the queue while main is broken (substitute review of #989).
                 self.note(f"{name} ({numbers}): CI red in {', '.join(shared[:5])}, which is red on main too "
@@ -842,23 +952,25 @@ class Step:
                 self.record_outcome("abandoned", f"Merge train: `{name}` shares failing lanes with main; waiting for main.")
                 self.delete_branch(name)
                 return
+            cause = ("on a source compiler error" if failure == train.COMPILE and train_metrics.attempts(run) == 1
+                     else "twice")
             for member in members:
                 number = member["pr"]
                 if action == "eject":
                     self.remove_label(number, train.TRAIN_LABEL)
                     self.remove_label(number, train.SOLO_LABEL)
                     self.comment(number, (
-                        f"**Removed from the merge train:** CI failed on this PR alone, twice "
+                        f"**Removed from the merge train:** CI failed on this PR alone {cause} "
                         f"({jobs}): {url}\n\nFix it and add it again with `coord train add {number}`."
                     ), "ejected", batch=name, run=run["id"], failed=failed[:10],
                        to=self.recipients(prs.get(number) or {"number": number}))
                 else:
                     self.add_label(number, train.SOLO_LABEL)
                     self.comment(number, (
-                        f"Batch `{name}` ({numbers}) failed CI twice ({jobs}): {url}\n\n"
+                        f"Batch `{name}` ({numbers}) failed CI {cause} ({jobs}): {url}\n\n"
                         f"Each PR in it will now be tested on its own; this one stays in the train."
                     ), "split", batch=name, run=run["id"], failed=failed[:10])
-            self.note(f"{name} ({numbers}): CI red twice ({jobs}); {action}")
+            self.note(f"{name} ({numbers}): CI red {cause} ({jobs}); {action}")
             self.delete_branch(name)
             return
         # action == "merge": check everything again; the batch was green at `tip`.
@@ -902,6 +1014,8 @@ class Step:
                     self.notify_held(pr, pr["head"], hold, reason)
                 return
         if self.mode == "live":
+            if verified_diff and not self.recheck_diff_base(name, main, self.main_ci(main)):
+                return
             try:
                 self.ref_writer.rest(f"repos/{{repo}}/git/refs/heads/{self.main_branch}", method="PATCH", body={"sha": tip, "force": False})
             except GitHubError as error:
@@ -985,10 +1099,25 @@ class Step:
             return
 
         main_state = self.main_ci(main)
-        if main_state.get("conclusion") == "failure":
-            self.note(f"main {main[:9]} is red ({', '.join(main_state.get('failed', [])[:3]) or 'see the run'}, "
-                      f"{main_state.get('url')}); not building a batch on it")
+        recovery = config.get("ci_recovery_lanes")
+        repair = False
+        red = main_state.get("conclusion") == "failure"
+        if red:
+            candidate = next((e["pr"] for e in entries if prs[e["pr"]].get("repair")
+                              and verdicts[e["pr"]][0] == train.READY), None)
+            if not recovery or not candidate:
+                self.note(f"main {main[:9]} is red ({main_state.get('url')}); waiting for a repair")
+                return
+            chosen["batch"], chosen["overtakes"] = [candidate], None
+            repair = True
+        elif recovery and main_state.get("pending"):
+            self.note(f"main {main[:9]} push CI is pending; waiting for its verdict")
             return
+        full = recovery and not self.covered_base(main, main_state)
+        if full and not repair:
+            # Recovery costs the same full gate for every PR. Preserve FIFO and
+            # solo isolation without spending an overtake on a nominal light batch.
+            chosen = train.plan(entries, verdicts, {n: prs[n]["labels"] for n in verdicts})
         name = train.batch_name(self.now)
         identity = {"GIT_AUTHOR_NAME": BOT_NAME, "GIT_AUTHOR_EMAIL": BOT_EMAIL,
                     "GIT_COMMITTER_NAME": BOT_NAME, "GIT_COMMITTER_EMAIL": BOT_EMAIL}
@@ -1031,6 +1160,14 @@ class Step:
         lane_plan.update(source="main", at=main)
         plan = {"version": 1, "batch": name, "base": main, "members": member_heads,
                 "builtAt": snapshot.iso(self.now), "batchCap": train.BATCH_CAP, "lanePlan": lane_plan}
+        if recovery:
+            plan["coverage"] = "full" if full else "verified"
+            if full:
+                plan["recoveryLanes"] = recovery
+                plan["repair"] = repair
+                lane_plan.update({"class": train.HEAVY, "lanes": None, "source": "recovery",
+                                  "reason": "repair of failing main" if repair else "unproven base"})
+                self.note(f"{name}: {lane_plan['reason']}; reserving heavy CI ({recovery})")
         # Add the plan to the final merge message before publishing anything. Keeping
         # its two parents preserves parse_batch and GitHub's normal merged-PR history.
         tip = self.git.out("commit-tree", tree, "-p", last_parent, "-p", last_head, *paragraphs[:-2],
@@ -1058,8 +1195,9 @@ class Step:
                      env=self.app_push_env() if workflow_batch else None)
         if workflow_batch:
             self.note(f"{name}: it changes .github/workflows/; pushed with the GitHub App token")
+        inputs = self.gate_inputs(plan)
         try:
-            self.gh.dispatch_workflow(train.ci_workflow(), name, train.ci_dispatch_inputs())
+            self.gh.dispatch_workflow(train.ci_workflow(), name, inputs)
         except GitHubError as error:
             if not workflow_batch:
                 raise
@@ -1071,7 +1209,7 @@ class Step:
                 f"Merge train: testing in batch `{name}` ({numbers}) at `{tip[:9]}` "
                 f"({'live' if self.mode == 'live' else 'dry run'})."
             ), "testing", batch=name, tip=tip, members=merged)
-        self.note(f"{name}: built {numbers} on main {main[:9]} -> {tip[:9]}; dispatched {train.ci_workflow()}" + (f" lanes={train.ci_lanes()}" if train.ci_lanes() else ""))
+        self.note(f"{name}: built {numbers} on main {main[:9]} -> {tip[:9]}; dispatched {train.ci_workflow()}" + (f" lanes={inputs['lanes']}" if inputs else ""))
 
 
     def refuse_gateless_batch(self, name: str, main: str, member_heads: List[Dict[str, Any]],
