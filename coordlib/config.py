@@ -31,6 +31,7 @@ DEFAULTS = {
     "notify_workflow": None,         # e.g. "notify-owner.yml"
     "verdict_job": None,             # e.g. "CI verdict"
     "wake_job": None,                # e.g. "Wake the merge train"
+    "ci_recovery_lanes": None,       # full gate for repairs and unproven bases
     "ci_lanes": None,                # e.g. "changed"
     "ignored_check_prefixes": [],    # check/status name prefixes to ignore in CI state
     "owner_only_paths": [],          # PRs touching these need the owner
@@ -99,6 +100,8 @@ def _merge(base, over, path, prefix=""):
         if key in base:
             default = base[key]
             field = prefix + key
+            if key == "ci_recovery_lanes" and value not in (None, "all"):
+                raise ConfigError(f"{path}: {field} must be 'all' or null")
             if key == "lane_classifier" and value is not None:
                 default = {"script": None, "rules": None}
             if isinstance(default, dict):

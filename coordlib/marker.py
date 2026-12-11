@@ -70,6 +70,7 @@ _FIELDS: Dict[str, Callable[[Any], bool]] = {
     "issue": _positive_int, "pr": _positive_int, "on": _positive_int,
     "files": _texts, "takesOverFrom": _texts, "to": _texts, "failed": _texts,
     "members": lambda value: isinstance(value, list) and all(_positive_int(item) for item in value),
+    "repair": lambda value: type(value) is bool,
     "everyone": lambda value: type(value) is bool,
     "leader": lambda value: type(value) is bool,
     "run": lambda value: value is None or _positive_int(value),

@@ -620,6 +620,15 @@ def valid_plan(plan: Any, batch: Optional[str] = None) -> bool:
                     or len(member["closes"]) > 100
                     or any(type(number) is not int or number <= 0 for number in member["closes"]))):
             return False
+    if "coverage" in plan and plan["coverage"] not in ("verified", "full"):
+        return False
+    if plan.get("coverage") == "full":
+        if (lanes.get("class") != HEAVY or type(plan.get("repair")) is not bool
+                or plan.get("recoveryLanes") != "all"
+                or (plan["repair"] and len(members) != 1)):
+            return False
+    elif "repair" in plan or "recoveryLanes" in plan:
+        return False
     selected = lanes.get("lanes")
     if lanes.get("class") not in (LIGHT, HEAVY) \
             or (selected is not None and (not isinstance(selected, list)
@@ -688,7 +697,7 @@ def is_gate_run(run: Dict[str, Any], tip: str) -> bool:
 
 # Why a red batch run failed (classify), judged by the signals GitHub leaves on each job,
 # never by how long it ran: an 8-second exit 1 is a real failure.
-REAL, TIMEOUT, INFRA, USER_CANCEL = "real", "timeout", "infra", "user-cancel"
+REAL, COMPILE, TIMEOUT, INFRA, USER_CANCEL = "real", "compile", "timeout", "infra", "user-cancel"
 # The job conclusions classify reads. A job that hits `timeout-minutes` ends `cancelled`,
 # not `timed_out`, and takes its run to `cancelled` with it.
 CLASSIFIED_JOB_CONCLUSIONS = ("failure", "timed_out", "startup_failure", "cancelled")
@@ -700,19 +709,36 @@ SETUP_STEP = "Set up job"
 # Reruns an infrastructure failure gets beyond MAX_ATTEMPTS before the batch is abandoned.
 INFRA_RETRIES = 2
 
+# Opt in from a CI build step by emitting a failed check annotation containing
+# this exact source diagnostic. An exit code, a test assertion, an arbitrary
+# compiler error, or a warning in a job that later failed is insufficient.
+_COMPILE_DIAGNOSTIC = re.compile(
+    r"coord:compile: [^:\r\n]+(?:"
+    r"\.swift:[1-9]\d*:[1-9]\d*: error: (?:"
+    r"cannot find '\w+' in scope|value of type '\w+' has no member '\w+'|"
+    r"the compiler is unable to type-check this expression in reasonable time; "
+    r"try breaking up the expression into distinct sub-expressions)"
+    r"|\.(?:c|cc|cpp|cxx|m|mm|h|hpp):[1-9]\d*:[1-9]\d*: fatal error: "
+    r"module '\w+' is needed but has not been provided, and implicit use of module files is disabled)"
+)
+
 
 def job_detail(job: Dict[str, Any], annotations: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     """What classify reads of one job (GitHub's jobs API) and its check-run annotations."""
     steps = job.get("steps") or []
-    failed = next((step.get("name") for step in steps
-                   if step.get("conclusion") in ("failure", "cancelled", "timed_out")), None)
+    failed = next((step for step in steps if step.get("conclusion") in ("failure", "cancelled", "timed_out")), {})
+    compile_error = failed.get("conclusion") == "failure" and any(
+        a.get("annotation_level") == "failure" and _COMPILE_DIAGNOSTIC.fullmatch(str(a.get("message") or ""))
+        for a in annotations
+    )
     return {"id": job.get("id"), "name": job.get("name"), "conclusion": job.get("conclusion"),
             "runner_id": job.get("runner_id"), "runner_name": job.get("runner_name"), "steps": len(steps),
-            "failed_step": failed, "annotations": [str(a.get("message") or "") for a in annotations]}
+            "failed_step": failed.get("name"), "annotations": [str(a.get("message") or "") for a in annotations],
+            "compile_error": compile_error}
 
 
 def job_class(job: Dict[str, Any]) -> str:
-    """REAL, TIMEOUT, INFRA or USER_CANCEL for one failed or cancelled job (job_detail)."""
+    """REAL, COMPILE, TIMEOUT, INFRA or USER_CANCEL for one job (job_detail)."""
     notes = [message.lower() for message in job.get("annotations") or []]
     if any(USER_CANCEL_SIGNAL in note for note in notes):
         return USER_CANCEL
@@ -721,6 +747,8 @@ def job_class(job: Dict[str, Any]) -> str:
     if (job.get("runner_id") == 0 or not job.get("steps") or job.get("failed_step") == SETUP_STEP
             or any(signal in note for note in notes for signal in INFRA_SIGNALS)):
         return INFRA
+    if job.get("conclusion") == "failure" and job.get("runner_id") and job.get("failed_step") and job.get("compile_error"):
+        return COMPILE
     return REAL
 
 
@@ -733,9 +761,14 @@ def classify(jobs: Sequence[Dict[str, Any]]) -> Optional[str]:
     Precedence: a person's cancel of any job decides the run (cancelling a run also stops
     its queued jobs, which look like infrastructure); then any real failure, so a mix of
     real and infrastructure counts as real; then a timeout; and only a run whose every
-    judged job is infrastructure counts as infrastructure.
+    judged job is infrastructure counts as infrastructure. Skip a retry only if
+    every substantive failed job reported a recognized source diagnostic.
     """
     classes = {job_class(job) for job in jobs if job.get("name") not in final_jobs()}
+    if classes == {COMPILE}:
+        return COMPILE
+    if COMPILE in classes:
+        classes.add(REAL)
     for kind in (USER_CANCEL, REAL, TIMEOUT, INFRA):
         if kind in classes:
             return kind
@@ -762,7 +795,9 @@ def run_action(run: Optional[Dict[str, Any]], batch_size: int, failure: Optional
     none was left to judge). An infrastructure failure or a timeout never splits a batch
     or ejects a PR: a timeout is re-run once and an infrastructure failure up to
     INFRA_RETRIES more times than MAX_ATTEMPTS, then the batch is abandoned for a later
-    rebuild. A real failure retries then splits or ejects, as always, and now also when the
+    rebuild. An explicit source compile failure goes directly to the normal split
+    or eject path, including its check for the same failure on main. Any other
+    real failure retries then splits or ejects, including when the
     run ended `cancelled` or `timed_out`. With no job to judge, only a `failure` conclusion
     takes that path; every other conclusion abandons the batch instead of blaming ordinary
     PRs (substitute review of #989). Step handles one narrower case separately: `startup_failure` on a
@@ -787,8 +822,8 @@ def run_action(run: Optional[Dict[str, Any]], batch_size: int, failure: Optional
         # A real failure is real whatever the run's conclusion: a run whose docs job also
         # timed out ends `cancelled`, and abandoning it would rebuild the same red batch until
         # the budget ran out. rerun-failed-jobs re-runs its cancelled jobs too.
-        if failure == REAL or conclusion == "failure":
-            if attempt < MAX_ATTEMPTS:
+        if failure in (REAL, COMPILE) or conclusion == "failure":
+            if attempt < MAX_ATTEMPTS and (failure != COMPILE or conclusion != "failure"):
                 return "rerun"
             return "eject" if batch_size == 1 else "split"
     return "abandon"  # startup_failure, skipped, neutral, stale; cancelled or timed_out with no job to judge
