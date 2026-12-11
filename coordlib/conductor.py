@@ -1282,10 +1282,10 @@ class Watcher:
             ], down)
 
     def previous_outage(self, windows: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-        """The most recent claude outage when it has run out and nobody has posted its
+        """The most recent shared Claude outage when it has run out and nobody has posted its
         `end`: the first good run after it posts one."""
         for window in reversed(windows):
-            if outage.affects(window["harness"], self.config.agent):
+            if outage.affects(window["harness"], self.config.agent, window_for=window.get("for") or ""):
                 return window if not window.get("closed") and window["end"] <= self.now else None
         return None
 

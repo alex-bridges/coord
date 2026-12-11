@@ -335,9 +335,7 @@ def filter_snapshot(
     all_claims = snap.get("claims") or []
 
     def matches_path(files: List[str]) -> bool:
-        if not path_norm:
-            return True
-        return any(f == path_norm or f.startswith(path_norm + "/") or path_norm.startswith(f + "/") for f in files)
+        return not path_norm or bool(snapshot.overlapping(files, [path_norm]))
 
     def matches_claim(c: Dict[str, Any]) -> bool:
         if mine:
@@ -353,29 +351,26 @@ def filter_snapshot(
         return matches_path(list(c.get("files") or []))
 
     def matches_pr(pr: Dict[str, Any]) -> bool:
-        claim = next((c for c in all_claims
-                      if c.get("pr") == pr.get("number")
-                      or (c.get("branch") == pr.get("branch") and not pr.get("fromFork"))), None)
+        linked = [c for c in all_claims if c.get("pr") == pr["number"]]
+        owners = {str(c.get("human") or "").lower() for c in linked}
+        owners.add(str(pr.get("author") or "").lower())
         if mine:
             is_mine = (
                 (bool(branch) and pr.get("branch") == branch and not pr.get("fromFork"))
-                or (claim is not None and (claim.get("agent") == me
-                                           or (bool(human) and str(claim.get("human") or "").lower() == human)))
-                or (bool(human) and str(pr.get("author") or "").lower() == human)
+                or any(c.get("agent") == me for c in linked)
+                or (bool(human) and human in owners)
             )
             if not is_mine:
                 return False
-        if owner_lc:
-            pr_author = str(pr.get("author") or "").lower()
-            claim_human = str((claim or {}).get("human") or "").lower()
-            if pr_author != owner_lc and claim_human != owner_lc:
-                return False
-        return matches_path(list(pr.get("files") or []))
+        if owner_lc and owner_lc not in owners:
+            return False
+        return matches_path(pr["files"]) or any(matches_path(c["files"]) for c in linked)
 
     prs = [p for p in (snap.get("prs") or []) if matches_pr(p)]
     claims = [c for c in all_claims if matches_claim(c)]
     kept_pr_nums = {p["number"] for p in prs}
-    kept_items = {f"PR #{n}" for n in kept_pr_nums} | {f"claim #{c['issue']}" for c in claims}
+    # Use the overlap producer's labels, including the agent on unlinked claims.
+    kept_items = {label for label, _, _ in snapshot.work_items(prs, claims)}
     overlaps = [o for o in (snap.get("overlaps") or []) if o.get("a") in kept_items or o.get("b") in kept_items]
     train_entries = [t for t in (snap.get("train") or []) if t.get("pr") in kept_pr_nums]
     return dict(snap, prs=prs, claims=claims, overlaps=overlaps, train=train_entries), labels

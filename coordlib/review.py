@@ -142,6 +142,8 @@ def human_reviews(pr: Dict[str, Any], trusted_logins: FrozenSet[str] = frozenset
     the PR's current head commit.
     """
     head = str(pr.get("headRefOid") or "").lower()
+    disallow_self = bool(config.get("disallow_self_approve"))
+    pr_author = str((pr.get("author") or {}).get("login") or "").lower()
     changes: set = set()
     approved: set = set()
     for node in _nodes(pr.get("latestOpinionatedReviews")):
@@ -155,6 +157,8 @@ def human_reviews(pr: Dict[str, Any], trusted_logins: FrozenSet[str] = frozenset
         if state == "CHANGES_REQUESTED" and (is_trusted or association in TRUSTED_REVIEW_ASSOCIATIONS):
             changes.add(login)
         elif state == "APPROVED" and is_trusted and head:
+            if disallow_self and (not pr_author or login.lower() == pr_author):
+                continue
             commit_oid = str(((node.get("commit") or {}).get("oid")) or "").lower()
             if commit_oid == head:
                 approved.add(login)
@@ -162,10 +166,16 @@ def human_reviews(pr: Dict[str, Any], trusted_logins: FrozenSet[str] = frozenset
 
 
 def unanswered_findings(pr: Dict[str, Any], *, include_human: Optional[bool] = None) -> int:
+    return finding_status(pr, include_human=include_human)[0]
+
+
+def finding_status(pr: Dict[str, Any], *, include_human: Optional[bool] = None) -> Tuple[int, bool]:
+    """Count findings and report whether a missing human-thread resolution affects eligibility."""
     threads = _nodes(pr.get("reviewThreads"))
     count_human = bool(config.get("count_human_review_threads")) if include_human is None else include_human
     pr_author = str(((pr.get("author") or {}).get("login")) or "").lower()
     count = 0
+    missing_resolution = False
     for thread in threads:
         if thread.get("isResolved"):
             continue
@@ -177,20 +187,20 @@ def unanswered_findings(pr: Dict[str, Any], *, include_human: Optional[bool] = N
             # count it rather than let a null hide a finding (Codex on #1218).
             count += 1
             continue
-        starter = (comments[0].get("author") or {}).get("login") or ""
-        if is_bot(starter):
-            replies = ((c.get("author") or {}).get("login") for c in comments[1:] if isinstance(c, dict))
-            answered = any(login and not is_bot(login) for login in replies)
-            if not answered:
-                count += 1
-        elif count_human:
-            if pr_author and starter.lower() == pr_author:
-                continue
-            replies = ((c.get("author") or {}).get("login") for c in comments[1:] if isinstance(c, dict))
-            answered = any(login and not is_bot(login) and login.lower() != starter.lower() for login in replies)
-            if not answered:
-                count += 1
-    return count
+        first = comments[0].get("author") or {}
+        starter = first.get("login") or ""
+        bot_thread = is_bot(starter) or first.get("__typename") == "Bot"
+        if not bot_thread and (not count_human or (pr_author and starter.lower() == pr_author)):
+            continue
+        replies = ((c.get("author") or {}) for c in comments[1:] if isinstance(c, dict))
+        if any(a.get("login") and not is_bot(a["login"]) and a.get("__typename") != "Bot"
+               and a["login"].lower() != starter.lower() for a in replies):
+            continue
+        if not bot_thread and thread.get("isResolved") is None:
+            missing_resolution = True
+        else:
+            count += 1
+    return count, missing_resolution
 
 
 def is_ignored_check(name: Optional[str]) -> bool:

@@ -323,6 +323,15 @@ def assess(pr: Dict[str, Any], head_at_add: Optional[str] = None,
     disallow_self = bool(config.get("disallow_self_approve"))
     accept_gh = bool(config.get("accept_github_approvals"))
     pr_author = str(pr.get("author") or "").lower()
+    if disallow_self:
+        # Cached snapshots can predate attribution. A head alone cannot prove
+        # that an approval or clean review came from someone other than its author.
+        if not pr_author:
+            return HOLD, HOLD_PARTIAL_DATA, "missing PR author for the self-approval check"
+        if approved_label in labels_on_pr and approved_head == pr.get("head") and not pr.get("ownerApprovedBy"):
+            return HOLD, HOLD_PARTIAL_DATA, "missing login for the current head's owner approval"
+        if pr.get("reviewedHead") and pr["reviewedHead"] == pr.get("head") and not pr.get("reviewedBy"):
+            return HOLD, HOLD_PARTIAL_DATA, "missing login for the current head's review attestation"
     owner_self = bool(disallow_self and pr_author and str(pr.get("ownerApprovedBy") or "").lower() == pr_author)
     approved_at_head = approved_label in labels_on_pr and approved_head == pr.get("head") and not owner_self
     if touched and not approved_at_head:

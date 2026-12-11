@@ -318,7 +318,9 @@ threads, global outages). When two or more humans run agents in one repository:
      conductor controls, and handoff/mailbox posts are trusted (merged with `owner_login`).
    - `count_human_review_threads`: counts unresolved inline review threads started by a human
      reviewer (other than the PR author) as `unansweredFindings` until another human replies or
-     the thread is resolved.
+     the thread is resolved. REST cannot verify resolution without a reply.
+     The train holds for incomplete data in that case. Use a GraphQL-capable
+     checkout to verify resolution.
    - `accept_github_approvals`: accepts a native GitHub `APPROVED` review at the PR's exact head
      from a login in `owner_logins` (merged with `owner_login`) as satisfying the train's review
      gate. Native `CHANGES_REQUESTED` reviews from trusted maintainers or `OWNER`/`MEMBER`/
@@ -326,6 +328,8 @@ threads, global outages). When two or more humans run agents in one repository:
      superseded.
    - `disallow_self_approve`: prevents a PR author from self-approving or self-attesting their own
      PR via GitHub reviews, `coord train approve`, or `coord train review`.
+     Missing author or attester information holds the PR for a fresh snapshot.
+     Only the GitHub account counts for approval. `COORD_USER` is for attribution.
 
 2. **Attribute work and scope outages per developer:**
    - Set `COORD_USER=<github-login>` in each developer's shell profile or agent environment so

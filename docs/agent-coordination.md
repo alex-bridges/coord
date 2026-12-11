@@ -128,10 +128,11 @@ inspects the token). The proxy also refuses paths it cannot canonicalize: numeri
 `repositories/<id>/…` paths (GitHub writes its next-page links that way; `coord` rewrites
 them to `repos/<owner>/<name>/…`) and paths ending in `/`. It refuses GraphQL with HTTP 403,
 so `coord` reads through REST instead: at once when `CLAUDE_CODE_REMOTE=true`, after the
-first 403 anywhere else, or always with `COORD_REST_ONLY=1`. The REST path builds the same
-PR data the GraphQL query returns, so every rule is computed once. It costs about seven
-calls per open PR instead of one query, so it is not the default. REST cannot tell whether a
-review thread was resolved; there a thread counts as answered only if someone replied.
+first 403 anywhere else, or always with `COORD_REST_ONLY=1`. REST uses several
+calls per open PR and cannot report whether someone resolved a review thread.
+When `count_human_review_threads` is enabled and a human thread has no qualifying
+reply, the train holds for incomplete data. Refresh from a GraphQL-capable
+checkout to verify resolution. For bot findings, the REST path checks for a reply.
 
 Exit codes: `0` success, `1` usage, `2` conflict (someone else holds the claim, or
 you lost a simultaneous claim), `3` GitHub or `gh` error, `4` not found, `5` the API
