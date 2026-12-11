@@ -40,6 +40,7 @@ DEFAULT_ADAPTER_TIMEOUT = 15
 DEFAULT_CUSTOM_TIMEOUT = 30
 NO_ETAG_MIN_INTERVAL = 30.0
 INITIAL_POLL_LOOKBACK = dt.timedelta(minutes=5)
+ROUTING_MAX_AGE = 300.0
 MAX_ADAPTER_ATTEMPTS = 3
 FAILED_RETRY_BASE_SECONDS = 10.0
 
@@ -485,6 +486,23 @@ def wake_notice(kind: str, comment_id: int, number: Optional[int], sender: str, 
     if kind == "handoff":
         return f"coord handoff {checked_id}{where} from {checked_sender} (sent {sent_at}): run `coord handoff take {checked_id}`"
     return f"coord message {checked_id}{where} from {checked_sender} (sent {sent_at}): run `coord inbox`"
+
+
+def is_wake_notice(prompt: Any) -> bool:
+    """Adapters submit prompts too. Exclude only an entire generated notice."""
+    if not isinstance(prompt, str):
+        return False
+    text = prompt.strip()
+    fields = re.match(
+        rf"coord (message|handoff) ({relay._HANDOFF_ID.pattern})(?: on #({relay._NUMBER.pattern}))? "
+        r"from (.{1,160}) \(sent ([0-9]{2}:[0-9]{2}:[0-9]{2}Z)\): run ", text,
+    )
+    if not fields:
+        return False
+    kind, cid, number, sender, sent_at = fields.groups()
+    notice = wake_notice(kind, int(cid), int(number) if number else None, sender, sent_at)
+    # tmux strips backticks before sending the text to the pane.
+    return text in (notice, notice.replace("`", ""))
 
 
 def _run_adapter(
@@ -1052,6 +1070,29 @@ def poll_github_comments(
 # MARK: - Agent-Side Waiter (`coord wait`)
 
 
+def _routing_board(gh: Any, pending: Set[int], now: float, max_age: float) -> Optional[Dict[str, Any]]:
+    """Use a board covering the requested threads or let one local reader refresh it."""
+    from .gh import AppAuthError, GitHubError
+
+    with cache.routing_lock(gh.repo) as acquired:
+        if not acquired:
+            return None
+        # Another waiter or watcher may have refreshed the snapshot since our read.
+        board = cache.load_snapshot(gh.repo, max_age)
+        if board and pending.issubset(msg.get("id") for msg in board.get("messages") or []):
+            return board
+        principal = gh.principal() if hasattr(gh, "principal") else budget.USER
+        reading = budget.current(gh.repo, principal=principal, now=now) if principal else None
+        if budget.decision("board", reading)[0] != budget.OK or getattr(gh, "app_unavailable", None):
+            return None
+        try:
+            board = snapshot.build(gh)
+        except (AppAuthError, GitHubError):
+            return None
+        cache.store_snapshot(gh.repo, board)
+        return board
+
+
 def event_matches_agent(
     event: Dict[str, Any],
     me: str,
@@ -1086,24 +1127,8 @@ def event_matches_agent(
     return False
 
 
-def _matching_unread_events(
-    repo: str,
-    me: str,
-    branch: str,
-    snap: Optional[Dict[str, Any]],
-    *,
-    since_dt: dt.datetime,
-    seen_ids: Set[int],
-    initial_events: Sequence[Dict[str, Any]] = (),
-    on_filter: Optional[int] = None,
-    from_filter: Optional[str] = None,
-    include_fyi: bool = False,
-    any_author: bool = False,
-) -> List[Dict[str, Any]]:
-    mine = _work_numbers(snap, me, branch)
-    if on_filter is not None:
-        mine.add(on_filter)
-    items: List[Dict[str, Any]] = []
+def _unread_events(repo: str, snap: Optional[Dict[str, Any]], since_dt: dt.datetime, seen_ids: Set[int],
+                   initial_events: Sequence[Dict[str, Any]] = ()) -> Iterable[Dict[str, Any]]:
     events = cache.read_events(repo)
     known = seen_ids.union(ev.get("id") for ev in events if type(ev.get("id")) is int)
     # A first poll can span more comments than the bounded local event log.
@@ -1127,6 +1152,32 @@ def _matching_unread_events(
         created = review.parse_time(ev.get("at"))
         if created is not None and created <= since_dt:
             continue
+        yield ev
+
+
+def _matching_unread_events(
+    repo: str,
+    me: str,
+    branch: str,
+    snap: Optional[Dict[str, Any]],
+    *,
+    since_dt: dt.datetime,
+    seen_ids: Set[int],
+    unread: Optional[Sequence[Dict[str, Any]]] = None,
+    on_filter: Optional[int] = None,
+    from_filter: Optional[str] = None,
+    include_fyi: bool = False,
+    any_author: bool = False,
+) -> List[Dict[str, Any]]:
+    mine = _work_numbers(snap, me, branch)
+    items: List[Dict[str, Any]] = []
+    events = unread if unread is not None else _unread_events(repo, snap, since_dt, seen_ids)
+    for ev in events:
+        if on_filter is None and snap and ev.get("resolvedTo") and any(
+            a.startswith("#") for a in ev.get("to") or []
+        ):
+            # A saved recipient can predate a change in claim ownership.
+            ev = dict(ev, resolvedTo=resolve_recipients(ev["to"], ev.get("on"), ev.get("from"), snap=snap))
         if event_matches_agent(
             ev, me, mine,
             on_filter=on_filter, from_filter=from_filter,
@@ -1195,21 +1246,52 @@ def wait_for_messages(
                             started_at=snapshot.iso(started_dt), from_agent=from_agent)
     delivered_all: List[Dict[str, Any]] = []
     initial_events: List[Dict[str, Any]] = []
+    routed: Set[int] = set()
+    next_refresh = 0.0
+    retry_refresh = False
     last_stat = None
     last_poll_mono = -1e9
     deadline = (get_now() + timeout) if timeout > 0 else None
 
     def check_now(force_check: bool = False) -> List[Dict[str, Any]]:
-        nonlocal last_stat, snap
+        nonlocal last_stat, snap, next_refresh, retry_refresh
         # A watcher can resolve a thread to this listener by refreshing only the board.
         st = (_file_stamp(cache.events_path(gh.repo)), _file_stamp(cache.snapshot_path(gh.repo)))
-        if not force_check and not initial_events and st == last_stat:
+        now = get_now()
+        if not force_check and not initial_events and st == last_stat and not (retry_refresh and now >= next_refresh):
             return []
+        if last_stat and st[1] != last_stat[1]:
+            routed.clear()
         last_stat = st
         snap = cache.load_snapshot(gh.repo, float("inf")) or snap
+        unread = list(_unread_events(gh.repo, snap, since_dt, seen_ids, initial_events))
+        # Explicit --on subscriptions and direct addresses need no claim lookup.
+        if on_number is None:
+            needed = {ev["id"] for ev in unread
+                      if ev.get("trusted") and ev.get("from") != me
+                      and (include_fyi or ev.get("wake") is not False)
+                      and (not from_agent or identity.matches(from_agent, ev.get("from") or ""))
+                      and any(a.startswith("#") for a in ev.get("to") or [])}
+            pending = needed - routed
+            if snap and snap.get("cacheAgeSeconds", 0) <= ROUTING_MAX_AGE:
+                pending.difference_update(msg.get("id") for msg in snap.get("messages") or [])
+            if pending and now >= next_refresh:
+                next_refresh = now + interval
+                fresh = _routing_board(gh, pending, (poll_wall or time.time)(), ROUTING_MAX_AGE)
+                if fresh is not None:
+                    snap = fresh
+                    unread = list(_unread_events(gh.repo, snap, since_dt, seen_ids, initial_events))
+                    routed.update(needed)
+                    pending.clear()
+            retry_refresh = bool(pending)
+            if pending:
+                # A previous claimant must not consume a message while a refresh
+                # is blocked. Direct addresses remain available on the local bus.
+                unread = [ev for ev in unread if ev["id"] not in pending
+                          or any(identity.matches(a, me) for a in ev.get("to") or [])]
         matches = _matching_unread_events(
             gh.repo, me, branch, snap,
-            since_dt=since_dt, seen_ids=seen_ids, initial_events=initial_events,
+            since_dt=since_dt, seen_ids=seen_ids, unread=unread,
             on_filter=on_number, from_filter=from_agent,
             include_fyi=include_fyi, any_author=any_author,
         )
@@ -1325,7 +1407,7 @@ class WatchDaemon:
         env: Optional[Dict[str, str]] = None,
         state_directory: Optional[str] = None,
         interval: float = 15.0,
-        max_age: float = 300.0,
+        max_age: float = ROUTING_MAX_AGE,
         allow_llm_relay: bool = True,
         now_fn: Optional[Callable[[], float]] = None,
         sleep_fn: Optional[Callable[[float], None]] = None,
@@ -1386,18 +1468,12 @@ class WatchDaemon:
                 self._checked_handoffs = True
         refresh = (pending and (sessions or endpoints or listeners)) or (needs_relay and not self._checked_handoffs)
         if snap is None and refresh and now_val >= self._next_board_attempt:
-            from .gh import AppAuthError, GitHubError
             self._next_board_attempt = now_val + self.interval
-            principal = self.gh.principal() if hasattr(self.gh, "principal") else budget.USER
-            reading = budget.current(self.gh.repo, principal=principal, now=now_val) if principal else None
-            if budget.decision("board", reading)[0] == budget.OK and not getattr(self.gh, "app_unavailable", None):
-                try:
-                    board = snapshot.build(self.gh)
-                    cache.store_snapshot(self.gh.repo, board)
-                    self._checked_handoffs = needs_relay
-                    pending.clear()
-                except (AppAuthError, GitHubError):
-                    pass
+            fresh = _routing_board(self.gh, pending, now_val, self.max_age)
+            if fresh is not None:
+                board = fresh
+                self._checked_handoffs = needs_relay
+                pending.clear()
         self._routed.update(routed - pending)
         wakes_sent: List[Dict[str, Any]] = []
         # Terminal records can arrive after a snapshot, even during a hold on

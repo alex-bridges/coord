@@ -732,6 +732,13 @@ def poll_lock(repo: str, timeout_seconds: float = 0.0) -> Iterator[bool]:
         yield acquired
 
 
+@contextlib.contextmanager
+def routing_lock(repo: str) -> Iterator[bool]:
+    """Coalesce ownership refreshes without blocking the local bus or comment polls."""
+    with _cache_lock(repo, "routing.lock", 0.0) as acquired:
+        yield acquired
+
+
 def wake_state_path(repo: str) -> str:
     return os.path.join(cache_dir(repo), "wake_state.json")
 

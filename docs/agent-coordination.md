@@ -632,7 +632,8 @@ records. Use `coord inbox` for durable history.
   monitors registered endpoints, including those on a different machine from
   the sender. Direct addresses need no board refresh. Thread addresses use
   current claims, PR ownership, trusted participants from the last 24 hours,
-  and active listeners.
+  and active listeners. Standalone waiters and watchers share the ownership
+  refresh. An explicit `wait --on 123` subscription skips that lookup.
 - `coord watch install` on macOS retains the checkout, configuration path, cache
   and state locations, and wake settings. Reinstall after moving the checkout.
   Use `coord watch status` to inspect local state without a GitHub request.
@@ -646,7 +647,8 @@ records. Use `coord inbox` for durable history.
   can cause a retry after expiry.
 - Automated notices contain identifiers only. GitHub authors must match a
   configured owner or trusted app. `--any-author` applies to the explicit waiter.
-- `--fyi` and `--no-wake` post without waking anyone. After eight autonomous turns
+- Broadcasts to `all`, `--fyi` and `--no-wake` post without waking anyone.
+  The user-prompt hook ignores generated wake notices. After eight autonomous turns
   in a 30-minute window by default, follow-ups stay paused until expiry, a
   human prompt (`coord hook user-prompt`), an explicit FYI, `--force-wake`, or
   `--reset-turns`. A paused handoff remains available to take manually.

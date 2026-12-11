@@ -1,4 +1,5 @@
 """Offline regressions for cold listeners, endpoint-only routing and launchd."""
+import contextlib
 import datetime as dt
 import json
 import os
@@ -78,14 +79,67 @@ class RoutingTests(WakeTestBase):
         current = self.api.board(claims=[{"agent": AGENT_B, "issue": 42}])
 
         def tick(seconds):
+            lock.close()
             self.clock += seconds
             daemon.pass_once()
 
-        with mock.patch.object(snapshot, "build", return_value=current) as build:
+        # The waiter cannot refresh while another reader owns the routing lock.
+        with contextlib.ExitStack() as lock, mock.patch.object(snapshot, "build", return_value=current) as build:
+            self.assertTrue(lock.enter_context(cache.routing_lock(self.gh.repo)))
             result = wake.wait_for_messages(self.gh, AGENT_B, timeout=1, now_fn=lambda: self.clock, sleep_fn=tick)
         self.assertEqual(result["status"], "message")
         build.assert_called_once()
         self.runner.assert_not_called()
+
+    def test_standalone_waiter_refreshes_claim_once_and_shares_the_result(self):
+        msg = self.message(target="#42")
+        current = self.api.board(claims=[{"agent": AGENT_B, "issue": 42}])
+        with mock.patch.object(snapshot, "build", return_value=current) as build:
+            for _ in range(2):
+                result = wake.wait_for_messages(self.gh, AGENT_B, timeout=0.05, peek=True)
+                self.assertEqual([e["id"] for e in result["items"]], [msg["id"]])
+        build.assert_called_once()
+        self.gh.rest_conditional.assert_called_once()
+
+    def test_standalone_waiter_replaces_invalidated_preclaim_board(self):
+        msg = self.message(target="#42")
+        old = self.api.board(claims=[{"agent": AGENT_C, "issue": 42}])
+        cache.store_snapshot(self.gh.repo, old)
+        cache.append_event(self.gh.repo, wake.event_from_comment(msg, self.gh.repo, snap=old))
+        cache.invalidate_snapshot(self.gh.repo)
+        current = self.api.board(claims=[{"agent": AGENT_B, "issue": 42}])
+        with mock.patch.object(snapshot, "build", return_value=current) as build:
+            result = wake.wait_for_messages(self.gh, AGENT_B, timeout=0.05)
+            self.assertEqual([e["id"] for e in result["items"]], [msg["id"]])
+            result = wake.wait_for_messages(self.gh, AGENT_C, timeout=0.05)
+            self.assertEqual(result["items"], [])
+        build.assert_called_once()
+
+    def test_waiter_retries_routing_on_budget_recovery_without_new_events(self):
+        msg = self.message(target="#42")
+        cache.append_event(self.gh.repo, wake.event_from_comment(msg, self.gh.repo))
+        current = self.api.board(claims=[{"agent": AGENT_B, "issue": 42}])
+        clock = [0.0]
+        now = snapshot.now_utc().timestamp()
+        cache.store_budget(self.gh.repo, {"core": {"remaining": 2, "used": 4998, "at": now, "reset": int(now) + 10}})
+
+        def tick(seconds):
+            self.assertEqual(build.call_count, 0)
+            clock[0] += seconds
+
+        with mock.patch.object(snapshot, "build", return_value=current) as build:
+            result = wake.wait_for_messages(self.gh, AGENT_B, timeout=20, interval=15,
+                                            now_fn=lambda: clock[0], sleep_fn=tick)
+        self.assertEqual(result["status"], "message")
+        self.assertEqual(clock[0], 15)
+        build.assert_called_once()
+
+    def test_explicit_subscription_does_not_need_claim_routing(self):
+        self.message(target="#42")
+        with mock.patch.object(snapshot, "build") as build:
+            result = wake.wait_for_messages(self.gh, AGENT_B, on_number=42, timeout=0.05)
+        self.assertEqual(result["status"], "message")
+        build.assert_not_called()
 
     def daemon(self):
         cache.store_endpoint(self.gh.repo, AGENT_B, {"harness": "codex", "codexThread": "current"})

@@ -600,7 +600,7 @@ def cmd_send(args: argparse.Namespace, gh: GitHub) -> int:
                          "(not all, a prefix ending in *, or #N)")
     recipients = args.to or (["all"] if args.on is None else [f"#{args.on}"])
     target = args.on if args.on is not None else find_or_create_mailbox(gh)
-    is_broadcast = recipients == ["all"]
+    is_broadcast = "all" in recipients
     fyi = bool(getattr(args, "fyi", False))
     force_wake = bool(getattr(args, "force_wake", False))
     reset_turns = bool(getattr(args, "reset_turns", False))
@@ -645,7 +645,10 @@ def cmd_send(args: argparse.Namespace, gh: GitHub) -> int:
         payload["on"] = args.on
     else:
         cache.remember_mailboxes(gh.repo, [target])
-    if fyi or paused_by_cap:
+    # A remote waiter sees the marker, while a local waiter sees the event.
+    # Both must make the same wake decision, including for broadcasts.
+    should_wake = not (fyi or paused_by_cap or is_broadcast)
+    if not should_wake:
         payload["wake"] = False
     if turn is not None:
         payload["turn"] = turn
@@ -664,7 +667,6 @@ def cmd_send(args: argparse.Namespace, gh: GitHub) -> int:
         created = posted.get("created_at")
         created_iso = created if isinstance(created, str) and len(created) >= 19 else snapshot.iso(now)
         sent_at = created_iso[11:19] + "Z"
-        should_wake = not fyi and not paused_by_cap and not is_broadcast
         cache.append_event(gh.repo, {
             "id": comment_id,
             "on": target,
@@ -2255,8 +2257,9 @@ def cmd_hook_user_prompt(args: argparse.Namespace, gh: GitHub) -> int:
         if harness == "agy" and payload.get("invocationNum") not in (None, 1):
             print("{}")
             return EXIT_OK
-        me = _hook_identity(payload, harness)
-        wake.record_human_activity(gh.repo, me)
+        if not wake.is_wake_notice(payload.get("prompt")):
+            me = _hook_identity(payload, harness)
+            wake.record_human_activity(gh.repo, me)
     except Exception:
         pass
     print("{}")

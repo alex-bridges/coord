@@ -1,15 +1,17 @@
 """Regression tests for paused conversations and actionable wait replies."""
 
 import datetime as dt
+import json
 import os
 import shlex
+import subprocess
 import sys
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import test_autonomous_wake as base
-from coordlib import EXIT_OK, cache, marker, snapshot, wake
+from coordlib import EXIT_OK, EXIT_TIMEOUT, cache, config, marker, snapshot, wake
 
 
 class WakeTurnTests(base.WakeTestBase):
@@ -53,6 +55,65 @@ class WakeTurnTests(base.WakeTestBase):
         self.assertEqual(wake.compute_turn("on:#42", base.AGENT_B, base.T0, None, [event], state, 30), 1)
         later = base.T0 + dt.timedelta(minutes=31)
         self.assertEqual(wake.compute_turn("on:#42", base.AGENT_B, later, None, [event], {}, 30), 1)
+
+    def test_tmux_prompt_preserves_cap_until_a_human_prompt(self):
+        sender, peer = base.AGENT_B, base.AGENT_A
+        self.assertEqual(self.send(sender, "--to", peer), (1, True))
+        event = cache.read_events(self.gh.repo)[0]
+        cache.store_endpoint(self.gh.repo, peer, {"harness": "claude", "tmuxPane": "%5"})
+        prompts = []
+
+        def tmux(argv, cwd, env, timeout):
+            if "-l" in argv:
+                prompts.append(argv[-1])
+            return subprocess.CompletedProcess(argv, 0, "%5 claude\n", "")
+
+        with mock.patch.dict(config.get("wake"), allow_tmux=True):
+            result = wake.dispatch_wakes(self.gh.repo, event, [peer], runner=tmux, env={})
+        self.assertEqual(result[0]["status"], "woken")
+        self.assertEqual(len(prompts), 1)
+        self.assertNotIn("`", prompts[0])
+
+        def submit(text):
+            payload = {"hook_event_name": "UserPromptSubmit", "prompt": text}
+            code, out, err = self.run_cli(["hook", "user-prompt"], peer, stdin_text=json.dumps(payload))
+            self.assertEqual(code, EXIT_OK, err)
+            self.assertEqual(json.loads(out), {})
+
+        submit(prompts[0])
+        self.assertNotIn(peer, cache.load_wake_state(self.gh.repo)["lastHumanByAgent"])
+        self.assertEqual(self.send(peer, "--to", sender), (2, False))
+        submit(prompts[0] + "\nPlease investigate this wake.")
+        self.assertIn(peer, cache.load_wake_state(self.gh.repo)["lastHumanByAgent"])
+        self.assertEqual(self.send(peer, "--to", sender), (1, True))
+
+    def test_generated_notices_do_not_count_as_human_input(self):
+        for kind in ("message", "handoff"):
+            for number, sender in ((42, base.AGENT_A), (None, "invalid sender")):
+                notice = wake.wake_notice(kind, 91, number, sender, "04:05:06Z")
+                for prompt in (notice, notice.replace("`", "")):
+                    with self.subTest(prompt=prompt):
+                        self.run_cli(["hook", "user-prompt", "--harness", "codex"], base.AGENT_B,
+                                     stdin_text=json.dumps({"prompt": prompt}))
+                        self.assertEqual(cache.load_wake_state(self.gh.repo)["lastHumanByAgent"], {})
+
+    def test_broadcasts_stay_quiet_on_another_machine_but_remain_readable(self):
+        broadcasts = ((), ("--to", "all"), ("--to", "all", "--force-wake"),
+                      ("--to", "all", "--to", base.AGENT_C))
+        for args in broadcasts:
+            self.assertEqual(self.send(base.AGENT_A, *args), (None, False))
+        for machine in ("local", "remote"):
+            root = self.cache_dir if machine == "local" else os.path.join(self.tmp.name, machine)
+            with self.subTest(machine=machine), mock.patch.dict(os.environ, {"COORD_CACHE_DIR": root}):
+                code, out, err = self.run_cli(["hook", "stop", "--harness", "claude", "--check-github"],
+                                              base.AGENT_B, stdin_text="{}")
+                self.assertEqual(code, EXIT_OK, err)
+                self.assertEqual(json.loads(out), {})
+                code, _, err = self.run_cli(["wait", "--timeout", "0.05"], base.AGENT_B)
+                self.assertEqual(code, EXIT_TIMEOUT, err)
+                code, out, err = self.run_cli(["wait", "--timeout", "1", "--include-fyi", "--json"], base.AGENT_B)
+                self.assertEqual(code, EXIT_OK, err)
+                self.assertEqual([item["wake"] for item in json.loads(out)["items"]], [False] * len(broadcasts))
 
     def test_direct_wait_replies_to_sender_even_with_a_cold_cache(self):
         self.send(base.AGENT_A, "--to", base.AGENT_B)
