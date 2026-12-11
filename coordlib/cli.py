@@ -996,6 +996,12 @@ def cmd_handoff_take(args: argparse.Namespace, gh: GitHub) -> int:
     record = {"id": posted.get("id"), "by": me, "at": posted.get("created_at") or snapshot.iso(snapshot.now_utc()),
               "url": posted.get("html_url")}
     cache.replace_acked(gh.repo, args.id, record)  # before the re-read: a failure after this keeps it ours
+    # A taker can arrive by ID on a machine without a watcher or cached board.
+    # Keep the original turn locally so the reply observes the sender's cap.
+    if payload.get("turn") is not None:
+        received = wake.event_from_comment(comment, gh.repo)
+        if received:
+            cache.append_event(gh.repo, received)
     # Read again: another taker may have posted between our check and our ack. Only an
     # ack with a smaller id than ours, by someone else, took the handoff first.
     try:

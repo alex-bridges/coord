@@ -11,7 +11,7 @@ from unittest import mock
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.dirname(__file__))
 
-from coordlib import cache, handoff, marker, relay, snapshot, wake
+from coordlib import budget, cache, handoff, marker, relay, snapshot, wake
 from test_autonomous_wake import AGENT_A, AGENT_B, T0, WakeTestBase
 
 OK = subprocess.CompletedProcess([], 0, "RELAYED\n", "")
@@ -177,3 +177,72 @@ class DeliveryTests(WakeTestBase):
         self.runner.side_effect = None
         self.assertEqual(self.send()["status"], "woken")
         self.assertEqual(self.runner.call_count, 2)
+
+    def test_relay_defers_reads_and_first_posts_during_budget_hold_but_wakes_locally(self):
+        cache.forget_endpoint(self.repo, AGENT_A)
+        self.add_handoff()
+        interrupted = str(self.event["id"])
+        self.add_handoff()
+        due = str(self.event["id"])
+        self.add_handoff()
+        local = str(self.event["id"])
+        cache.store_snapshot(self.repo, self.api.board())
+        entries = {interrupted: {"attempts": 3, "givingUp": snapshot.iso(T0), "givingUpPosts": 1},
+                   due: {"attempts": 3}}
+        relay.save_state(self.relay_dir, {"handoffs": entries})
+        cache.store_budget(self.repo, {"core": {"remaining": 10, "used": 4990, "at": T0.timestamp(),
+                                                 "reset": int(T0.timestamp()) + 60}})
+        read, post = mock.Mock(return_value=[]), mock.Mock(return_value={})
+        seconds = 0
+        daemon = wake.WatchDaemon(self.gh, post, read=read, runner=self.runner, me=AGENT_B,
+                                  now_fn=lambda: T0.timestamp() + seconds)
+        for seconds in (0, 5, 10):
+            self.assertEqual(daemon.pass_once()["poll"]["reason"], "budget-low")
+        self.gh.rest_conditional.assert_not_called()
+        read.assert_not_called()
+        post.assert_not_called()
+        self.runner.assert_called_once()
+        state = relay.load_state(self.relay_dir)["handoffs"]
+        self.assertEqual(state[local]["attempts"], 1)
+        self.assertEqual(state[interrupted], entries[interrupted])
+        self.assertEqual(state[due], entries[due])
+
+        seconds = 60
+        self.gh.app_unavailable = "token unavailable"
+        daemon.pass_once()
+        read.assert_not_called()
+        post.assert_not_called()
+        self.gh.app_unavailable = None
+        daemon.pass_once()
+        read.assert_called_once()
+        self.assertEqual([c.args[2]["relayGaveUp"] for c in post.call_args_list], [int(interrupted), int(due)])
+
+    def test_relay_rechecks_app_budget_between_reconciliation_and_post(self):
+        cache.forget_endpoint(self.repo, AGENT_A)
+        self.add_handoff()
+        key = str(self.event["id"])
+        entries = {key: {"attempts": 3, "givingUp": snapshot.iso(T0), "givingUpPosts": 1}}
+        relay.save_state(self.relay_dir, {"handoffs": entries})
+        app = budget.app_principal(7)
+        window = {"used": 4000, "at": T0.timestamp(), "reset": int(T0.timestamp()) + 60}
+        cache.store_principal(self.repo, app, {"core": {"windows": [window]}})
+        read, post = mock.Mock(), mock.Mock(return_value={})
+        seconds = 0
+        daemon = wake.WatchDaemon(self.gh, post, read=read, runner=self.runner, me=AGENT_B,
+                                  now_fn=lambda: T0.timestamp() + seconds)
+        with mock.patch.object(self.gh, "principal", return_value=None) as principal:
+            def identify_installation(*args):
+                principal.return_value = app
+                return []
+
+            read.side_effect = identify_installation
+            daemon.pass_once(snap=self.api.board())
+            seconds = 5  # No conditional poll due, but reconciliation still needs a live budget check.
+            daemon.pass_once(snap=self.api.board())
+            read.assert_called_once()
+            post.assert_not_called()
+            self.assertEqual(relay.load_state(self.relay_dir)["handoffs"], entries)
+            seconds = 60
+            daemon.pass_once(snap=self.api.board())
+        self.assertEqual(read.call_count, 2)
+        post.assert_called_once()

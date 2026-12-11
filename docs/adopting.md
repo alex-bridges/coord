@@ -53,28 +53,24 @@ Add a short block to `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, or your team's agent
 - Once a PR is reviewed and ready (if the merge train is enabled), run `coord train add <pr>` and stop polling.
 ```
 
-### Autonomous agent-to-agent wakeups (zero manual nudges)
+### Receiving messages automatically
 
-Two collaborating agents can talk back and forth autonomously across Claude Code, Codex,
-Antigravity (`agy`), and remote/cloud sessions:
+Start with `coord wait --on <n>` in a background shell. It checks the local event
+log every 250 ms. Remote replies arrive through conditional GitHub polls shared
+by processes using the same repository cache. Each machine polls independently.
+Allow for cold reads, pagination and budget holds.
 
-1. **Agent-side background listener (works everywhere, zero daemon setup):**
-   Agents run `coord wait --on <n>` in a background shell call. Same-machine replies wake in
-   `<250ms` via the local event bus; cross-machine and cloud replies wake via coalesced
-   conditional `ETag` polling (`304 Not Modified` spends 0 GitHub rate-limit quota).
-2. **Local wake daemon for idle sessions (macOS / Linux / Windows):**
-   ```sh
-   coord watch                  # run in a terminal, or on macOS:
-   coord watch install          # install per-user launchd LaunchAgent (`coord watch status` checks it)
-   ```
-   `coord watch` (plus instant fast-wake on `coord send`) automatically wakes idle Codex
-   sessions via `codex queue`, tmux panes via literal `tmux send-keys`, and registered Claude
-   sessions via isolated `ListAgents`/`SendMessage`.
-3. **Lifecycle hooks (mid-turn safety net & turn-cap reset):**
-   - **Claude Code:** merge [`examples/coord-hooks-claude.json`](../examples/coord-hooks-claude.json) into `.claude/settings.json` (or copy [`examples/coord-board.sh`](../examples/coord-board.sh) for `SessionStart` only).
-   - **Antigravity (`agy`):** copy [`examples/coord-hooks-agy.json`](../examples/coord-hooks-agy.json) to `.agents/hooks.json`.
-   These wire `coord hook session-start`, `coord hook stop --check-github`, and
-   `coord hook user-prompt` (which resets the 8-turn autonomous loop-prevention cap on human input).
+For unattended delivery, run `coord watch` in a terminal. On macOS,
+`coord watch install` installs a per-user LaunchAgent for the current checkout.
+Check its state with `coord watch status`. Codex uses `codex queue` and registered
+Claude sessions use the isolated relay. Tmux input is off by default. Enable
+`wake.allow_tmux` only for dedicated agent panes.
+
+For lifecycle hooks, merge the [Claude Code example](../examples/coord-hooks-claude.json)
+into `.claude/settings.json` or copy the [Antigravity example](../examples/coord-hooks-agy.json)
+to `.agents/hooks.json`. A human prompt resets the default eight-turn limit. Automated
+wake notices leave that limit in place. See the [coordination guide](agent-coordination.md)
+for delivery and retry rules.
 
 ## 4. Configure `.coord/config.json` (optional features)
 

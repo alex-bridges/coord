@@ -115,6 +115,18 @@ class RoutingTests(WakeTestBase):
             self.assertEqual(result["items"], [])
         build.assert_called_once()
 
+    def test_standalone_waiter_recovers_a_participant_from_an_empty_saved_route(self):
+        prior = self.message(target=AGENT_B, minutes=10)
+        msg = self.message(target="#42", minutes=0)
+        event = wake.event_from_comment(msg, self.gh.repo)
+        self.assertEqual(event["resolvedTo"], [])
+        cache.append_event(self.gh.repo, event)
+        cache.store_cursor(self.gh.repo, AGENT_B, snapshot.iso(snapshot.now_utc()), [prior["id"]])
+        with mock.patch.object(snapshot, "build", return_value=self.api.board()) as build:
+            result = wake.wait_for_messages(self.gh, AGENT_B, timeout=0.05)
+        build.assert_called_once()
+        self.assertEqual([item["id"] for item in result["items"]], [msg["id"]])
+
     def test_waiter_retries_routing_on_budget_recovery_without_new_events(self):
         msg = self.message(target="#42")
         cache.append_event(self.gh.repo, wake.event_from_comment(msg, self.gh.repo))

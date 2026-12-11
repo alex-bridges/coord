@@ -375,10 +375,12 @@ class Watcher:
     def __init__(self, gh: Any, post: Callable[[int, str, Dict[str, Any]], Dict[str, Any]],
                  runner: Optional[Runner] = None, env: Optional[Dict[str, str]] = None,
                  now: Optional[dt.datetime] = None, me: Optional[str] = None,
-                 read: Optional[Reader] = None, state_directory: Optional[str] = None):
+                 read: Optional[Reader] = None, state_directory: Optional[str] = None,
+                 allow_github: Optional[Callable[[], bool]] = None):
         self.gh = gh
         self.post = post
         self.read = read
+        self.allow_github = allow_github or (lambda: True)
         self.runner = runner if runner is not None else ChildRunner()
         self.env = dict(os.environ if env is None else env)
         self.now = now or snapshot.now_utc()
@@ -540,14 +542,13 @@ class Watcher:
         if dry_run:
             self.say(f"handoff {item['id']}: would give up ({why})")
             return
-        resuming = bool(entry.get("givingUp"))
-        entry.setdefault("givingUp", snapshot.iso(self.now))
-        entry.setdefault("gaveUpReason", why)
-        self.save(state, False)
         if not isinstance(item.get("on"), int):
+            entry.setdefault("gaveUpReason", why)
             self.confirm(entry, None, "no issue to post on")
             return
-        if resuming:
+        if entry.get("givingUp"):
+            if not self.allow_github():
+                return
             if self.read is None:
                 raise RuntimeError("an earlier give-up post may have landed and nothing can read the issue to check")
             records = self.read(item["on"], item.get("at") or entry["givingUp"])
@@ -567,6 +568,12 @@ class Watcher:
                                       "recorded on this machine only")
             self.save(state, False)
             return
+        # A reconciliation read may have crossed the floor. Defer without
+        # consuming a post attempt or making a first post appear interrupted.
+        if not self.allow_github():
+            return
+        entry.setdefault("givingUp", snapshot.iso(self.now))
+        entry.setdefault("gaveUpReason", why)
         entry["givingUpPosts"] = entry.get("givingUpPosts", 0) + 1
         self.save(state, False)
         payload = {"kind": "msg", "v": 1, "agent": self.me, "to": [item["from"]], "relayGaveUp": item["id"]}

@@ -279,6 +279,8 @@ def _entry_matches_scope(
     msg_to: Sequence[str],
     mailbox_numbers: Set[int],
 ) -> bool:
+    if "all" in msg_to:
+        return False  # An announcement cannot restart a conversation.
     if scope.startswith("on:#"):
         wanted = int(scope[4:])
         return msg_on == wanted
@@ -316,7 +318,9 @@ def compute_turn(
 
     for msg in (snap or {}).get("messages") or []:
         payload = msg.get("payload") or {}
-        if payload.get("kind") != "msg" and not marker.recipients(payload):
+        # Protocol receipts have no conversational turn. Taking a handoff
+        # must not turn the recipient's next reply into the start of a chain.
+        if payload.get("kind") != "msg" or handoff.ack_of(msg) or payload.get("relayGaveUp"):
             continue
         if repo and not handoff.trusted(msg, repo):
             continue
@@ -337,7 +341,7 @@ def compute_turn(
         by_id[msg_id] = (created, msg_id, msg_sender, msg_wake, msg_turn)
 
     for ev in events:
-        if not ev.get("trusted", True):
+        if not ev.get("trusted", True) or ev.get("handoffRecord") or ev.get("kind", "msg") != "msg":
             continue
         ev_id = ev.get("id")
         if type(ev_id) is not int:
@@ -448,8 +452,8 @@ def _message_event(message: Dict[str, Any], repo: str, source: str) -> Optional[
         return None
     sender = str(payload.get("agent") or (message.get("author") or {}).get("login") or "?")
     trusted = handoff.trusted(message, repo)
-    wake_val = payload.get("wake")
-    wake_flag = True if wake_val is None else bool(wake_val)
+    # Broadcasts are informational even when a v1 sender omitted the wake flag.
+    wake_flag = "all" not in recipients and payload.get("wake", True) is True
     turn = payload.get("turn") if type(payload.get("turn")) is int else None
     is_handoff = payload.get("kind") == "msg" and payload.get("handoff") is True
     gave_up = payload.get("relayGaveUp")
@@ -462,6 +466,7 @@ def _message_event(message: Dict[str, Any], repo: str, source: str) -> Optional[
         cache.remember_mailboxes(repo, [event_on])
     return {
         "id": message["id"],
+        "kind": payload.get("kind"),
         "on": event_on,
         "from": sender,
         "to": list(recipients),
@@ -1130,6 +1135,7 @@ def event_matches_agent(
 def _unread_events(repo: str, snap: Optional[Dict[str, Any]], since_dt: dt.datetime, seen_ids: Set[int],
                    initial_events: Sequence[Dict[str, Any]] = ()) -> Iterable[Dict[str, Any]]:
     events = cache.read_events(repo)
+    taken = cache.load_acked(repo)
     known = seen_ids.union(ev.get("id") for ev in events if type(ev.get("id")) is int)
     # A first poll can span more comments than the bounded local event log.
     for event in initial_events:
@@ -1149,6 +1155,8 @@ def _unread_events(repo: str, snap: Optional[Dict[str, Any]], since_dt: dt.datet
         ev_id = ev.get("id")
         if type(ev_id) is not int or ev_id in seen_ids:
             continue
+        if ev.get("handoff") and str(ev_id) in taken:
+            continue  # A manual take can have seeded the turn history itself.
         created = review.parse_time(ev.get("at"))
         if created is not None and created <= since_dt:
             continue
@@ -1173,10 +1181,10 @@ def _matching_unread_events(
     items: List[Dict[str, Any]] = []
     events = unread if unread is not None else _unread_events(repo, snap, since_dt, seen_ids)
     for ev in events:
-        if on_filter is None and snap and ev.get("resolvedTo") and any(
+        if on_filter is None and snap and ev.get("trusted") and any(
             a.startswith("#") for a in ev.get("to") or []
         ):
-            # A saved recipient can predate a change in claim ownership.
+            # Even an empty route may predate the current claims and participants.
             ev = dict(ev, resolvedTo=resolve_recipients(ev["to"], ev.get("on"), ev.get("from"), snap=snap))
         if event_matches_agent(
             ev, me, mine,
@@ -1441,6 +1449,14 @@ class WatchDaemon:
         listeners = cache.load_listeners(self.gh.repo)
         return sessions, endpoints, listeners
 
+    def _allow_relay_github(self) -> bool:
+        """Recheck the spending principal at each relay read and post, even between polls."""
+        if getattr(self.gh, "app_unavailable", None):
+            return False
+        principal = self.gh.principal() if hasattr(self.gh, "principal") else budget.USER
+        reading = budget.current(self.gh.repo, principal=principal, now=self.now_fn()) if principal else None
+        return budget.decision("handoff watch", reading)[0] == budget.OK
+
     def pass_once(self, snap: Optional[Dict[str, Any]] = None, dry_run: bool = False) -> Dict[str, Any]:
         now_val = self.now_fn()
         now_dt = dt.datetime.fromtimestamp(now_val, tz=dt.timezone.utc)
@@ -1526,6 +1542,7 @@ class WatchDaemon:
             rw = relay.Watcher(
                 self.gh, self.post, runner=self.runner, env=self.env,
                 now=now_dt, me=self.me, read=self.read, state_directory=self.dir,
+                allow_github=self._allow_relay_github,
             )
             rw.run(board, dry_run)
             relay_lines = [line for line in rw.lines if line != "nothing to relay"]

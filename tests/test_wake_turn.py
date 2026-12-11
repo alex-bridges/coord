@@ -36,6 +36,30 @@ class WakeTurnTests(base.WakeTestBase):
         self.assertEqual(self.send(b, "--to", a, "--fyi"), (None, False))
         self.assertEqual(self.send(a, "--to", b), (1, True))
 
+    def test_handoff_ack_does_not_reset_paused_or_inflight_conversations(self):
+        a, b = base.AGENT_A, base.AGENT_B
+        for sender, recipient, turn in ((a, b, 1), (b, a, 2), (a, b, 3)):
+            self.assertEqual(self.send(sender, "--on", "42", "--handoff", "--to", recipient,
+                                       board=self.api.board()), (turn, turn == 1))
+            sent = self.api.comments[-1]
+            code, _, err = self.run_cli(["handoff", "take", str(sent["id"])], recipient)
+            self.assertEqual(code, EXIT_OK, err)
+            ack = self.api.comments[-1]
+            self.assertEqual(marker.decode(ack["body"])["ack"], sent["id"])
+            events = [wake.event_from_comment(row, self.gh.repo) for row in (sent, ack)]
+            for board, bus in ((self.api.board(), []), (None, events)):
+                self.assertEqual(wake.compute_turn("on:#42", recipient, snapshot.now_utc(), board,
+                                                   bus, {}, 30, repo=self.gh.repo), turn + 1)
+
+    def test_taking_by_id_on_a_cold_machine_retains_the_original_turn(self):
+        a, b = base.AGENT_A, base.AGENT_B
+        self.assertEqual(self.send(a, "--handoff", "--to", b), (1, True))
+        with mock.patch.dict(os.environ, {"COORD_CACHE_DIR": os.path.join(self.tmp.name, "taker")}):
+            code, _, err = self.run_cli(["handoff", "take", str(self.api.comments[-1]["id"])], b)
+            self.assertEqual(code, EXIT_OK, err)
+            self.assertEqual(wake.wait_for_messages(self.gh, b, timeout=0.05)["items"], [])
+            self.assertEqual(self.send(b, "--to", a), (2, False))
+
     def test_issue_cap_survives_board_only_read_and_explicit_resets_work(self):
         a, b = base.AGENT_A, base.AGENT_B
         self.assertEqual(self.send(a, "--on", "42"), (1, True))
@@ -114,6 +138,19 @@ class WakeTurnTests(base.WakeTestBase):
                 code, out, err = self.run_cli(["wait", "--timeout", "1", "--include-fyi", "--json"], base.AGENT_B)
                 self.assertEqual(code, EXIT_OK, err)
                 self.assertEqual([item["wake"] for item in json.loads(out)["items"]], [False] * len(broadcasts))
+
+    def test_v1_broadcast_without_wake_flag_stays_quiet_on_cold_start(self):
+        # A broadcast posted by the base branch has no wake flag.
+        payload = {"kind": "msg", "v": 1, "agent": base.AGENT_A, "to": ["all"]}
+        announcement = self.api.add(1001, marker.compose("FYI", payload))
+        self.assertFalse(wake.event_from_comment(announcement, self.gh.repo)["wake"])
+        cache.store_snapshot(self.gh.repo, self.api.board())
+        code, out, err = self.run_cli(["hook", "stop", "--harness", "claude"], base.AGENT_B, stdin_text="{}")
+        self.assertEqual(code, EXIT_OK, err)
+        self.assertEqual(json.loads(out), {})
+        self.assertEqual(wake.wait_for_messages(self.gh, base.AGENT_B, timeout=0.05)["items"], [])
+        result = wake.wait_for_messages(self.gh, base.AGENT_B, include_fyi=True, timeout=0.05)
+        self.assertEqual([item["id"] for item in result["items"]], [announcement["id"]])
 
     def test_direct_wait_replies_to_sender_even_with_a_cold_cache(self):
         self.send(base.AGENT_A, "--to", base.AGENT_B)
