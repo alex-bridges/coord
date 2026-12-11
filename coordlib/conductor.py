@@ -811,11 +811,24 @@ class Watcher:
                 return False, hosts
         return True, hosts
 
+    def delivery_cursor(self) -> Optional[str]:
+        """An inbox read during a wake can precede a crash or a failed run. The
+        new leader cannot see this host's pendingInbox. Keep the earliest pending
+        train notice inside its overlap until the wake succeeds or escalates."""
+        cursor = _time(cache.load_cursor(self.gh.repo, self.config.agent))
+        if cursor is None:
+            return None
+        handled = self.state.get("handled") or {}
+        for key, item in (self.state.get("pendingInbox") or {}).items():
+            if item.get("kind") == "train" and not (handled.get(key) or {}).get("escalated"):
+                cursor = min(cursor, _time(item.get("at")) or cursor)
+        return iso(cursor)
+
     def beat(self, leader: bool, extra: Dict[str, Any]) -> None:
         payload = {"kind": "conductor", "v": 1, "event": "beat", "leader": leader, "agent": self.config.agent,
                    "host": self.config.host,
                    "beat": iso(self.now + (snapshot.now_utc() - self.began)),
-                   "seenThrough": cache.load_cursor(self.gh.repo, self.config.agent)}
+                   "seenThrough": self.delivery_cursor()}
         payload.update({k: v for k, v in extra.items() if v is not None})
         wake = payload.get("lastWake") or {}
         text = (f"Conductor watcher on **{self.config.host}** (`{self.config.agent}`): "

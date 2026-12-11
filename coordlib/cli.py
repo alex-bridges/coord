@@ -1120,6 +1120,9 @@ def confirmed_add_head(args: argparse.Namespace, gh: GitHub, pr: Dict[str, Any])
 
 
 def cmd_train_add(args: argparse.Namespace, gh: GitHub) -> int:
+    if args.repair and not config.get("ci_recovery_lanes"):
+        print("coord: --repair requires ci_recovery_lanes in .coord/config.json", file=sys.stderr)
+        return EXIT_USAGE
     me = identity.agent_id()
     snap = get_snapshot(gh, 0)
     pr = next((p for p in snap["prs"] if p["number"] == args.pr), None)
@@ -1141,9 +1144,12 @@ def cmd_train_add(args: argparse.Namespace, gh: GitHub) -> int:
         f"Adding asserts this PR is not an owner-only carve-out; those carry `{needs_label}` until "
         f"the owner adds `{approved_label}`. A new push after this point takes the PR out of the train."
     )
+    if args.repair:
+        text += "\n\nRequested as a standalone repair of failing main, with the full recovery gate."
     # The head marker first, the label second: the label is what queues the PR, so it
     # must never exist without the record of the head it was added at (Codex on #989).
     post_comment(gh, args.pr, text, {"kind": "train-add", "v": 1, "agent": me, "pr": args.pr, "head": head,
+                                      **({"repair": True} if args.repair else {}),
                                       **({"fallback": args.owner_fallback} if args.owner_fallback else {})})
     train_step.ensure_labels(gh)
     gh.rest(f"repos/{{repo}}/issues/{args.pr}/labels", method="POST", body={"labels": [train.TRAIN_LABEL]})
@@ -1790,6 +1796,7 @@ def parser() -> argparse.ArgumentParser:
     add.add_argument("--note")
     add.add_argument("--head", type=head_sha, metavar="SHA",
                      help="the full 40-character SHA you pushed; refused unless GitHub shows it as the PR's head")
+    add.add_argument("--repair", action="store_true", help="test this reviewed head alone with the recovery gate when main is red")
     add.add_argument("--owner-fallback", help="the agent that hears the train's held/removed notices when you "
                      "have stopped (your dispatching lead)")
     add.set_defaults(func=cmd_train_add)

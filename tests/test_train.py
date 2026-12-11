@@ -1495,7 +1495,8 @@ class StepTests(unittest.TestCase):
         h1 = self.pr_branch(1, "c.txt", "c\n")
         fake = FakeGitHub([ready_node(1, h1, "pr1")], self.main)
         self.queue(fake, 1, h1, 20)
-        fake.main_runs = [{"id": 900, "status": "completed", "conclusion": "failure", "html_url": "main-run"}]
+        fake.main_runs = [{"id": 900, "event": "push", "head_sha": self.main, "head_branch": "main",
+                           "status": "completed", "conclusion": "failure", "html_url": "main-run"}]
         fake.jobs[900] = [{"name": "Android", "conclusion": "failure"}]
         lines = self.step(fake).run()
         self.assertEqual(fake.dispatched, [])
@@ -1505,7 +1506,8 @@ class StepTests(unittest.TestCase):
         fake, name, tip = self.build_batch([(1, h1)])
         self.run_on(fake, name, tip, conclusion="failure", run_attempt=2)
         fake.add_job(77, "Android")
-        fake.main_runs = [{"id": 900, "status": "completed", "conclusion": "failure", "html_url": "main-run"}]
+        fake.main_runs = [{"id": 900, "event": "push", "head_sha": self.main, "head_branch": "main",
+                           "status": "completed", "conclusion": "failure", "html_url": "main-run"}]
         fake.jobs[900] = [{"name": "Android", "conclusion": "failure"}]
         lines = self.step(fake).run()
         self.assertEqual(fake.posted("ejected"), [])
@@ -1592,7 +1594,8 @@ class StepTests(unittest.TestCase):
         self.run_on(fake, name, tip, conclusion="failure", run_attempt=2)
         fake.add_job(77, "CoreKit release gate")
         fake.add_job(77, "CI verdict")
-        fake.main_runs = [{"id": 900, "status": "completed", "conclusion": "failure", "html_url": "main-run"}]
+        fake.main_runs = [{"id": 900, "event": "push", "head_sha": self.main, "head_branch": "main",
+                           "status": "completed", "conclusion": "failure", "html_url": "main-run"}]
         fake.jobs[900] = [{"name": "Android", "conclusion": "failure"}, {"name": "CI verdict", "conclusion": "failure"}]
         self.step(fake).run()
         self.assertEqual(fake.posted("ejected"), [1], "main red in Android does not excuse a red release gate")
