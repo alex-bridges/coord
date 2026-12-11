@@ -18,7 +18,7 @@ import os
 import re
 import tempfile
 import time
-from typing import Any, Callable, Dict, Iterator, List, Optional
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 from urllib.parse import quote
 
 from . import compat, config, review
@@ -524,6 +524,7 @@ def load_listeners(repo: str) -> List[Dict[str, Any]]:
                 "pid": row["pid"],
                 "agent": row["agent"],
                 "on": row.get("on"),
+                "from": row.get("from") if isinstance(row.get("from"), str) else None,
                 "branch": row.get("branch") if isinstance(row.get("branch"), str) else "",
                 "startedAt": _timestamp(row.get("startedAt")) or "",
             })
@@ -531,7 +532,7 @@ def load_listeners(repo: str) -> List[Dict[str, Any]]:
 
 
 def register_listener(repo: str, agent: str, pid: int, on: Optional[int] = None,
-                      branch: str = "", started_at: str = "") -> bool:
+                      branch: str = "", started_at: str = "", from_agent: Optional[str] = None) -> bool:
     if type(pid) is not int or pid <= 0 or not isinstance(agent, str) or not agent:
         return False
     with _cache_lock(repo, "listeners.lock", 5.0) as acquired:
@@ -542,6 +543,7 @@ def register_listener(repo: str, agent: str, pid: int, on: Optional[int] = None,
             "pid": pid,
             "agent": agent,
             "on": on,
+            "from": from_agent,
             "branch": branch or "",
             "startedAt": started_at or "",
         })
@@ -582,70 +584,91 @@ def _read_events_unlocked(path: str) -> List[Dict[str, Any]]:
                     continue
                 if isinstance(item, dict) and type(item.get("seq")) is int:
                     out.append(item)
-    except OSError:
+    except FileNotFoundError:
         return []
     return out
 
 
 def read_events(repo: str, after_seq: int = 0) -> List[Dict[str, Any]]:
     """Read events from the local event bus with `seq > after_seq`."""
-    rows = _read_events_unlocked(events_path(repo))
+    try:
+        rows = _read_events_unlocked(events_path(repo))
+    except OSError:
+        return []
     return [row for row in rows if row["seq"] > after_seq]
 
 
 def latest_event_seq(repo: str) -> int:
-    rows = _read_events_unlocked(events_path(repo))
-    return max((row["seq"] for row in rows), default=0)
+    return max((row["seq"] for row in read_events(repo)), default=0)
 
 
 def append_event(repo: str, event: Dict[str, Any]) -> int:
-    """Append an event atomically to events.jsonl, deduping by comment `id`, and return `seq`."""
+    """Return the stored event's sequence, or zero on failure."""
+    seq, _ = append_events(repo, [event])
+    return seq
+
+
+def append_events(repo: str, events: List[Dict[str, Any]]) -> Tuple[int, int]:
+    """Return (last requested sequence, number inserted), or (0, 0) on failure.
+
+    Read and deduplicate under one lock. A whole poll is published in one
+    replacement so a partial batch cannot displace unread events on retry.
+    """
+    if not events:
+        return 0, 0
     path = events_path(repo)
-    with _cache_lock(repo, "events.lock", 5.0) as acquired:
-        if not acquired:
-            return 0
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        existing = _read_events_unlocked(path)
-        event_id = event.get("id")
-        if type(event_id) is int and event_id > 0:
-            for prev in existing:
-                if prev.get("id") == event_id:
-                    return prev["seq"]
-        seq = (max((row["seq"] for row in existing), default=0)) + 1
-        record = dict(event, seq=seq)
-        if len(existing) >= EVENTS_MAX_LINES:
-            kept = existing[-(EVENTS_KEEP_LINES - 1):] + [record]
-            fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".tmp-events-")
-            try:
-                compat.chmod_private(fd, tmp)
-                with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                    for item in kept:
-                        handle.write(json.dumps(item, ensure_ascii=True, separators=(",", ":")) + "\n")
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                compat.atomic_replace(tmp, path)
-            except OSError:
-                with contextlib.suppress(OSError):
-                    os.unlink(tmp)
-        else:
-            line = json.dumps(record, ensure_ascii=True, separators=(",", ":")) + "\n"
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-            handle = None
-            try:
-                compat.chmod_private(fd, path)
-                handle = os.fdopen(fd, "a", encoding="utf-8")
-                handle.write(line)
-                handle.flush()
-                os.fsync(handle.fileno())
-            except OSError:
-                if handle is None:
-                    with contextlib.suppress(OSError):
-                        os.close(fd)
-            finally:
-                if handle is not None:
-                    with contextlib.suppress(OSError):
-                        handle.close()
-        return seq
+    try:
+        with _cache_lock(repo, "events.lock", 5.0) as acquired:
+            if not acquired:
+                return 0, 0
+            existing = _read_events_unlocked(path)
+            by_id = {row["id"]: row["seq"] for row in existing if type(row.get("id")) is int}
+            seq = max((row["seq"] for row in existing), default=0)
+            added = []
+            for event in events:
+                event_id = event.get("id")
+                if type(event_id) is int and event_id > 0:
+                    if event_id in by_id:
+                        last = by_id[event_id]
+                        continue
+                    by_id[event_id] = seq + 1
+                seq += 1
+                last = seq
+                added.append(dict(event, seq=seq))
+            if added:
+                _write_events(path, existing, added)
+            return last, len(added)
+    except OSError:
+        return 0, 0
+
+
+def _write_events(path: str, existing: List[Dict[str, Any]], added: List[Dict[str, Any]]) -> None:
+    if len(added) == 1 and len(existing) < EVENTS_MAX_LINES:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as handle:
+            compat.chmod_private(fd, path)
+            handle.write(json.dumps(added[0], separators=(",", ":")) + "\n")
+            handle.flush()
+            os.fsync(fd)
+        return
+
+    rows = existing + added
+    if len(rows) > EVENTS_MAX_LINES:
+        # Preserve as much of the incoming batch as fits in the bounded log.
+        keep = min(EVENTS_MAX_LINES, max(EVENTS_KEEP_LINES, len(added)))
+        rows = rows[-keep:]
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".tmp-events-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            compat.chmod_private(fd, tmp)
+            for row in rows:
+                handle.write(json.dumps(row, separators=(",", ":")) + "\n")
+            handle.flush()
+            os.fsync(fd)
+        compat.atomic_replace(tmp, path)
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
 
 
 def poll_path(repo: str) -> str:
@@ -656,6 +679,7 @@ def _default_poll_state() -> Dict[str, Any]:
     return {
         "version": 1,
         "anchor": None,
+        "coveredSince": None,
         "etag": None,
         "lastPollAt": 0.0,
         "lastCommentId": 0,
@@ -678,6 +702,7 @@ def load_poll_state(repo: str) -> Dict[str, Any]:
     not_mod = data.get("notModifiedCount")
     etag_supported = data.get("etagSupported")
     base["anchor"] = anchor
+    base["coveredSince"] = _timestamp(data.get("coveredSince"))
     base["etag"] = etag
     if isinstance(last_poll, (int, float)) and not isinstance(last_poll, bool):
         base["lastPollAt"] = float(last_poll)

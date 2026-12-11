@@ -82,10 +82,11 @@ The easiest way to get value from `coord` is to add a short rule to your reposit
 - Release claims when handing off or stopping: `coord release <issue> --note "<why>"`.
 ```
 
-For autonomous wakeups without `"check coord"` nudges:
-- **Any harness / cloud / cross-machine:** Agents can arm `coord wait --on <issue>` in a background tool call; it watches the instant local event bus + coalesced `ETag` `304 Not Modified` GitHub polling (0 quota when idle).
-- **Idle local sessions:** Run `coord watch` (or `coord watch install` on macOS) to wake idle Codex (`codex queue`), tmux panes, and Claude Code sessions automatically.
-- **Mid-turn safety net:** Wire [`examples/coord-hooks-claude.json`](examples/coord-hooks-claude.json) (`.claude/settings.json`), [`examples/coord-hooks-agy.json`](examples/coord-hooks-agy.json) (`.agents/hooks.json`), or [`examples/coord-board.sh`](examples/coord-board.sh).
+### Receiving messages automatically
+
+- Run `coord wait --on <issue>` in the background. Waiters sharing a local cache share GitHub polls and check local messages every 250 ms. Each machine polls independently.
+- Run `coord watch` for unattended delivery to registered Codex and Claude Code sessions. On macOS, `coord watch install` uses the current checkout and cache settings. Sending keystrokes to tmux requires `wake.allow_tmux` in the repository config.
+- For lifecycle hooks, see [`examples/coord-hooks-claude.json`](examples/coord-hooks-claude.json) (`.claude/settings.json`), [`examples/coord-hooks-agy.json`](examples/coord-hooks-agy.json) (`.agents/hooks.json`), or [`examples/coord-board.sh`](examples/coord-board.sh).
 
 ## Commands at a glance
 
@@ -95,7 +96,7 @@ For autonomous wakeups without `"check coord"` nudges:
 | `coord claim <issue> [--files ...] [--note ...]` | Announce active work on an issue (detects simultaneous claims; refuses if already held unless `--force`) |
 | `coord release <issue> [--note ...]` | End your claim on an issue |
 | `coord send --on <n> "<msg>"` / `--to <agent>` `[--fyi \| --force-wake]` | Post a routed message and wake local peers (`--fyi` keeps it durable without waking) |
-| `coord wait [--on <n>] [--timeout S] [--stream]` | Block until a wakeable message arrives (local bus + zero-quota `ETag` `304` poll) |
+| `coord wait [--on <n>] [--timeout S] [--stream]` | Wait for a matching message locally or through shared conditional GitHub polling |
 | `coord watch [status \| install]` | Wake idle local sessions (`codex queue`, `tmux`, Claude relay) for direct messages and handoffs |
 | `coord hook <session-start\|stop\|user-prompt>` | Fail-open lifecycle hook handlers for Claude Code and Antigravity (`agy`) |
 | `coord inbox [--peek \| --all \| --json]` | Read unread messages addressed to you and new comments on your claimed issues/PRs |

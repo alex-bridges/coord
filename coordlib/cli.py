@@ -1931,9 +1931,10 @@ def _format_wait_item(item: Dict[str, Any]) -> str:
     where = f"#{item['on']}" if item.get("on") is not None else "mailbox"
     turn = f" · turn {item['turn']}" if item.get("turn") else ""
     tag = " · handoff" if item.get("handoff") else ""
-    fyi = " · fyi" if item.get("wake") is False else ""
+    if item.get("wake") is False:
+        tag += " · wake paused" if turn else " · fyi"
     body = "  " + (item.get("text") or "").replace("\n", "\n  ")
-    lines = [f"[{item.get('at') or ''}] {item.get('from') or '?'} · {where}{turn}{tag}{fyi}", body]
+    lines = [f"[{item.get('at') or ''}] {item.get('from') or '?'} · {where}{turn}{tag}", body]
     if item.get("url"):
         lines.append(f"  {item['url']}")
     if item.get("handoff"):
@@ -2002,10 +2003,18 @@ def cmd_wait(args: argparse.Namespace, gh: GitHub) -> int:
         print(f"\nPAUSED: autonomous turn limit ({cfg['maxTurns']}) reached. "
               "Check with the user or pass --force-wake to continue.")
     first = items[0]
-    reply_target = f"--on {first['on']}" if isinstance(first.get("on"), int) else f"--to {first.get('from')}"
+    number = first.get("on")
+    sender = handoff.agent_words(first.get("from"))
+    # --on alone cannot address a mailbox. Only quote a validated sender
+    # in a command someone might copy, including with --any-author.
+    reply_target = None
+    if type(number) is int and number > 0 and number not in known_mailboxes(gh.repo):
+        reply_target = f"--on {number}"
+    elif sender and not sender.startswith("-"):
+        reply_target = f'--to "{sender}"'
     listen_scope = f" --on {args.on}" if args.on else ""
-    print(f"\nreply: coord send {reply_target} \"...\" (or --fyi to close without waking) · "
-          f"keep listening: coord wait{listen_scope}")
+    reply = f'reply: coord send {reply_target} "..." (or --fyi to close without waking) · ' if reply_target else ""
+    print(f"\n{reply}keep listening: coord wait{listen_scope}")
     return EXIT_OK
 
 
@@ -2068,6 +2077,8 @@ def cmd_watch_status(args: argparse.Namespace, gh: GitHub) -> int:
 
 def cmd_watch_install(args: argparse.Namespace, gh: GitHub) -> int:
     coord_entry = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "coord"))
+    if args.interval is None:
+        args.interval = wake.settings()["pollIntervalSeconds"]
     if args.interval < 1:
         raise UsageError("--interval must be >= 1 second")
     if args.dry_run:
@@ -2544,7 +2555,7 @@ def parser() -> argparse.ArgumentParser:
     w_status.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     w_status.set_defaults(func=cmd_watch_status)
     w_install = watch_sub.add_parser("install", help="install or remove the macOS launchd LaunchAgent for `coord watch`")
-    w_install.add_argument("--interval", type=int, default=15, help="conditional poll interval in seconds (default 15)")
+    w_install.add_argument("--interval", type=int, default=argparse.SUPPRESS, help="override configured poll interval in seconds")
     w_install.add_argument("--uninstall", action="store_true", help="stop and remove the LaunchAgent")
     w_install.add_argument("--dry-run", action="store_true", help="print what would be installed/removed without touching launchd")
     w_install.add_argument("--json", action="store_true", default=argparse.SUPPRESS)

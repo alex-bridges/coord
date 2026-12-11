@@ -458,6 +458,8 @@ class Watcher:
     def step(self, item: Dict[str, Any], entries: Dict[str, Dict[str, Any]], sessions: Dict[str, Dict[str, Any]],
              state: Dict[str, Any], dry_run: bool) -> int:
         """One handoff; 1 when it waits for its next attempt, else 0."""
+        from . import wake  # wake also uses this module's command and runner
+
         key = str(item["id"])
         entry = entries.get(key)
         if item["acked"]:
@@ -476,10 +478,13 @@ class Watcher:
             if entry is not None:
                 entry["acknowledged"] = local.get("at") or snapshot.iso(self.now)
             return 0
+        cfg = wake.settings(self.env)
+        if not cfg["allowClaudeRelay"] or item["wake"] is False or wake.turn_cap_exceeded(item["turn"], cfg["maxTurns"]):
+            return 0
         names = targets(item, sessions)
         if not names:
             return 0  # nobody on this machine to wake; the handoff waits in the inbox
-        entry = entries.setdefault(key, {"attempts": 0})
+        entry = entries.get(key, {"attempts": 0})
         if entry.get("givingUp"):
             self.give_up(item, entry, entry.get("gaveUpReason") or "no ack", state, dry_run)
             return 0
@@ -490,32 +495,38 @@ class Watcher:
             self.give_up(item, entry, f"no ack after {entry['attempts']} relay attempt(s)", state, dry_run)
             return 0
         attempt = entry["attempts"] + 1
-        texts = []
+        results = []
         for agent in names:
             name = sessions[agent].get("name")
             try:
-                texts.append((name, command(prompt(item["id"], item.get("on"), name, attempt), self.settings["model"])))
+                text = command(prompt(item["id"], item.get("on"), name, attempt), self.settings["model"])
             except IdentifierError as error:
                 # This machine's registry entry is bad; skip it here, give nothing up for anyone.
                 self.say(f"handoff {key}: skipped {agent} ({error}); fix it with `coord session register`")
-        if not texts:
-            if not entries[key].get("lastAttempt"):
-                del entries[key]
-            return 0
-        entry["attempts"] = attempt
-        entry["lastAttempt"] = snapshot.iso(self.now)
-        entry["nextAttempt"] = snapshot.iso(self.now + self.backoff(attempt))
-        self.save(state, dry_run)  # the attempt is on disk before the relay runs
-        results = []
-        for name, text in texts:
+                continue
+            delivery = wake.Delivery(self.gh.repo, item, agent, self.now, cfg, handoff_attempt=attempt)
+            if delivery.reserve(check_only=dry_run, relay_timeout=self.settings["timeout"]):
+                continue
             if dry_run:
                 results.append(f"{name}: dry run")
                 continue
-            os.makedirs(self.dir, exist_ok=True)
-            with tempfile.TemporaryDirectory(prefix="run-", dir=self.dir) as scratch:  # under the checked state folder
-                result = self.runner(text, scratch,
-                                     relay_environment(self.env), self.settings["timeout"])
-            results.append(f"{name}: {outcome(result)}")
+            status = "failed"
+            try:
+                if not results:
+                    # Count only a real attempt. Save before the first relay runs.
+                    entries[key] = entry
+                    entry["attempts"] = attempt
+                    entry["lastAttempt"] = snapshot.iso(self.now)
+                    entry["nextAttempt"] = snapshot.iso(self.now + self.backoff(attempt))
+                    self.save(state, False)
+                with tempfile.TemporaryDirectory(prefix="run-", dir=self.dir) as scratch:
+                    result = self.runner(text, scratch, relay_environment(self.env), self.settings["timeout"])
+                status = outcome(result)
+            finally:
+                delivery.finish("handoff-relay", "woken" if status == "relayed" else status, status)
+            results.append(f"{name}: {status}")
+        if not results:
+            return 0
         entry["lastResult"] = ", ".join(results)
         self.say(f"handoff {key}: relay attempt {attempt}/{self.settings['maxAttempts']} ({entry['lastResult']})")
         self.save(state, dry_run)

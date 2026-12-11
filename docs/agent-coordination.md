@@ -607,33 +607,49 @@ malformed name in `sessions.json` reaches no wake line and no relay.
 
 ## Autonomous agent-to-agent wakeups (`wait`, `watch`, `hook`)
 
-`coord` supports autonomous multi-turn conversation between agents across Claude Code, Codex,
-Antigravity (`agy`), and cross-machine or cloud sessions (`coordlib/wake.py`):
+Run `coord wait --on 123` in a background tool call to wait for a reply. Use
+`coord wait --from 'codex@*'` to narrow the sender. The listener checks the local
+event log and cached board first. A cold listener requests the unread interval
+from its inbox cursor or the last seven days. It records only the IDs it delivers,
+so the next `coord inbox` can still show other messages and review comments.
+`--peek` leaves the inbox untouched. A match exits 0 and a timeout exits 6.
 
-- **Instant local event bus + zero-quota ETag polling:** Same-machine `coord send` appends an
-  event to `events.jsonl` (`<250ms` wakeup, 0 extra GitHub reads). Cross-machine and cloud
-  agents use coalesced `If-None-Match` (`ETag`) polling on `repos/{repo}/issues/comments?since=<anchor>`,
-  which returns `304 Not Modified` at 0 rate-limit cost while idle (`poll.lock` / `poll.json`).
-  If GitHub quota drops below `COORD_BUDGET_READ_FLOOR`, remote polling pauses automatically
-  while local `events.jsonl` delivery continues.
-- **Agent-side listener (`coord wait`):** Blocks until a wakeable message arrives (either on the
-  local bus or via conditional poll), advances the agent's inbox cursor, and exits `0` (or `6`
-  on timeout). Live listeners register in `listeners.json` (pruned by PID liveness) so `coord send`
-  and `coord watch` avoid double-waking sessions already waiting in `coord wait`.
-- **Idle-session daemon (`coord watch`) & fast-wake on `send`:** `coord send` immediately runs
-  zero-LLM adapters (`codex queue --thread` for auto-detected `CODEX_THREAD_ID`, literal
-  `tmux send-keys -l` for `$TMUX_PANE`) for idle local recipients, and `coord watch` (installable
-  on macOS with `coord watch install`) continuously covers idle Codex, tmux, and registered Claude
-  sessions (`ListAgents`/`SendMessage`) plus untaken `--handoff` items.
-- **Identifier-only security & trusted authors:** Automated wakes never pass untrusted comment
-  bodies into any CLI argument, prompt, or hook `reason`; remote wakes require a trusted author
-  (`owner_login`, `owner_logins`, `coord_app_login`, or `reviewer_bot_login`).
-- **Turn-cap circuit breaker:** Direct and `--on #N` messages auto-wake by default (`--fyi` /
-  `--no-wake` sets `"wake": false` for informational/closing notes). To prevent ping-pong loops,
-  `coord` stamps an additive `"turn"` counter on `coord:v1` messages and pauses autonomous wakes
-  after `wake.max_turns` (default 8) consecutive autonomous turns within `wake.window_minutes`
-  (default 30). Human prompts (`coord hook user-prompt`), `--fyi`, `--force-wake`, or
-  `--reset-turns` reset the counter.
+### Polling and API budget
+
+Local waiters check for file changes every 250 ms. Waiters and watchers sharing
+the same repository cache share one conditional poll every 15 seconds by default.
+A new waiter can widen the first poll's five-minute watcher window. Each machine
+has its own poll state. Budget for cold reads, changed pages, and board refreshes.
+A single page can use an ETag for a subsequent 304. Full pages must be drained
+because a new comment can appear on a later page without changing the first.
+When the read budget runs low, polling pauses and rechecks the budget on later
+passes. Local delivery continues. The shared event log retains up to 1,000
+records. Use `coord inbox` for durable history.
+
+### Unattended delivery
+
+- `coord send` posts to GitHub before attempting local delivery. `coord watch`
+  monitors registered endpoints, including those on a different machine from
+  the sender. Direct addresses need no board refresh. Thread addresses use
+  current claims, PR ownership, trusted participants from the last 24 hours,
+  and active listeners.
+- `coord watch install` on macOS retains the checkout, configuration path, cache
+  and state locations, and wake settings. Reinstall after moving the checkout.
+  Use `coord watch status` to inspect local state without a GitHub request.
+- Codex uses `codex queue --thread`. Claude Code uses the isolated relay.
+  Set `wake.allow_tmux` to `true` only for dedicated agent panes. The watcher
+  checks that the registered harness is in the foreground before sending keys.
+- The sender and watcher share an expiring reservation for each comment and
+  recipient on the same machine. Matching listeners, read receipts and successful
+  deliveries suppress duplicate launches. The handoff relay retains bounded
+  retries until acknowledgment. A crash between launch and recording success
+  can cause a retry after expiry.
+- Automated notices contain identifiers only. GitHub authors must match a
+  configured owner or trusted app. `--any-author` applies to the explicit waiter.
+- `--fyi` and `--no-wake` post without waking anyone. After eight autonomous turns
+  in a 30-minute window by default, follow-ups stay paused until expiry, a
+  human prompt (`coord hook user-prompt`), an explicit FYI, `--force-wake`, or
+  `--reset-turns`. A paused handoff remains available to take manually.
 
 ## Session start
 

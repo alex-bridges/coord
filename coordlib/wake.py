@@ -1,12 +1,12 @@
 """Autonomous agent-to-agent wake engine, local event bus, conditional poller, and daemon.
 
 Bridges local and cross-machine agents across harnesses (Claude Code, Codex, Antigravity):
-- Same-machine delivery happens in <250ms via `~/.cache/<state_dir>/<repo>/events.jsonl`
+- Local waiters check every 250 ms via `~/.cache/<state_dir>/<repo>/events.jsonl`
   and zero-LLM local fast-wake adapters (`codex queue`, `tmux send-keys`) without extra
   GitHub reads.
 - Cross-machine and cloud delivery uses coalesced `If-None-Match` (`ETag`) polling on
-  `repos/{repo}/issues/comments?since=<anchor>`, which costs zero GitHub rate-limit quota
-  on `304 Not Modified`.
+  `repos/{repo}/issues/comments?since=<anchor>`, with per-page budget checks
+  and validators for completed single-page results.
 - Automated wakes are strictly identifier-only (never passing untrusted comment bodies)
   and bounded by a cross-machine autonomous turn-cap circuit breaker.
 """
@@ -83,7 +83,7 @@ def settings(env: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
         "cooldownSeconds": _env_float(env, "COORD_WAKE_COOLDOWN", float(cfg.get("cooldown_seconds", 5)), 0.0, 3600.0),
         "pollIntervalSeconds": _env_float(env, "COORD_WAKE_POLL_INTERVAL", float(cfg.get("poll_interval_seconds", 15)), 1.0, 3600.0),
         "sendAutoWake": env.get("COORD_SEND_AUTO_WAKE", "1") != "0",
-        "allowTmux": bool(cfg.get("allow_tmux", True)) and env.get("COORD_WAKE_TMUX", "1") != "0",
+        "allowTmux": cfg.get("allow_tmux") is True and env.get("COORD_WAKE_TMUX", "1") != "0",
         "allowCodexQueue": bool(cfg.get("allow_codex_queue", True)) and env.get("COORD_WAKE_CODEX_QUEUE", "1") != "0",
         "allowClaudeRelay": bool(cfg.get("allow_claude_relay", True)) and env.get("COORD_WAKE_CLAUDE_RELAY", "1") != "0",
         "customCommand": list(cfg.get("custom_command") or []),
@@ -167,12 +167,17 @@ def resolve_recipients(
     mailbox_numbers: Sequence[int] = (),
 ) -> List[str]:
     """Resolve explicit `--to`, `*` prefixes, and `--on #N` addresses to concrete agent IDs."""
+    if not any(addr.startswith("#") or addr.endswith("*") for addr in recipients):
+        return sorted(set(recipients) - {"", "all", sender})
     now = now or snapshot.now_utc()
     cutoff = now - PARTICIPANT_WINDOW
     mailboxes = set(mailbox_numbers or ())
     snap_claims = (snap or {}).get("claims") or []
     snap_prs = (snap or {}).get("prs") or []
-    snap_messages = (snap or {}).get("messages") or []
+    # A marker's agent and to fields are self-declared. Only allow trusted
+    # participants to expand the set of agents a later thread send can wake.
+    snap_messages = [msg for msg in (snap or {}).get("messages") or []
+                     if handoff.trusted(msg, snap.get("repo"))]
 
     local_pool: Set[str] = set(sessions or {}) | set(endpoints or {})
     local_pool.update(row["agent"] for row in (listeners or ()) if row.get("agent"))
@@ -235,7 +240,8 @@ def resolve_recipients(
                     if handoff.is_exact_address(to):
                         targets.add(to)
             for row in listeners or ():
-                if row.get("on") == num and row.get("agent"):
+                if (row.get("on") == num and row.get("agent")
+                        and (not row.get("from") or identity.matches(row["from"], sender))):
                     targets.add(row["agent"])
         elif addr.endswith("*"):
             for candidate in all_known:
@@ -355,7 +361,9 @@ def compute_turn(
     for created, _id, last_sender, msg_wake, last_turn in ordered:
         if human_reset_at is not None and created <= human_reset_at:
             return 1
-        if msg_wake is False:
+        # An explicit --fyi carries no turn. A capped send still carries its
+        # turn so the next follow-up or reply cannot silently restart wakes.
+        if msg_wake is False and last_turn is None:
             return 1
         if last_sender == sender:
             return last_turn if last_turn is not None else 1
@@ -392,49 +400,23 @@ def event_from_comment(
     comment_id = comment.get("id")
     if type(comment_id) is not int or comment_id <= 0:
         return None
+    message = snapshot.coord_comment(comment)
+    if message is not None:
+        event = _message_event(message, repo, source)
+        if event is None:
+            return None
+        event["at"] = event["at"] or snapshot.iso(now or snapshot.now_utc())
+        event["resolvedTo"] = resolve_recipients(
+            event["to"], event["on"], event["from"],
+            snap=snap, sessions=sessions, endpoints=endpoints, listeners=listeners,
+            now=now, mailbox_numbers=cache.load_mailboxes(repo),
+        )
+        return event
+
     body = comment.get("body") or ""
-    payload = marker.decode(body)
     number = _number_from_url(comment.get("issue_url") or "")
     created_at = comment.get("created_at") or snapshot.iso(now or snapshot.now_utc())
     url = comment.get("html_url") or ""
-
-    if payload is not None:
-        recipients = marker.recipients(payload)
-        if not recipients:
-            return None
-        sender = str(payload.get("agent") or (comment.get("user") or {}).get("login") or "?")
-        trusted = handoff.trusted({"author": snapshot.comment_author(comment)}, repo)
-        wake_val = payload.get("wake")
-        wake_flag = True if wake_val is None else bool(wake_val)
-        turn = payload.get("turn") if type(payload.get("turn")) is int else None
-        is_handoff = payload.get("kind") == "msg" and payload.get("handoff") is True
-        event_on = number if number is not None else payload.get("on")
-        mailboxes = set(cache.load_mailboxes(repo))
-        if trusted and payload.get("kind") == "msg" and "on" not in payload and isinstance(event_on, int):
-            mailboxes.add(event_on)
-            cache.remember_mailboxes(repo, [event_on])
-        resolved = resolve_recipients(
-            recipients, event_on, sender,
-            snap=snap, sessions=sessions, endpoints=endpoints, listeners=listeners,
-            now=now, mailbox_numbers=mailboxes,
-        )
-        text = _strip_send_heading(marker.strip(body))
-        return {
-            "id": comment_id,
-            "on": event_on,
-            "from": sender,
-            "to": list(recipients),
-            "resolvedTo": resolved,
-            "at": created_at,
-            "url": url,
-            "text": text,
-            "wake": wake_flag,
-            "handoff": is_handoff,
-            "turn": turn,
-            "trusted": trusted,
-            "source": source,
-        }
-
     # Plain GitHub comment without a coord marker: never wakes automatically (trusted=False),
     # but remains visible when an explicit listener runs with --any-author.
     if number is None:
@@ -453,6 +435,44 @@ def event_from_comment(
         "handoff": False,
         "turn": None,
         "trusted": False,
+        "source": source,
+    }
+
+
+def _message_event(message: Dict[str, Any], repo: str, source: str) -> Optional[Dict[str, Any]]:
+    """Decode cached and freshly polled markers with the same GitHub author policy."""
+    payload = message.get("payload") or {}
+    recipients = marker.recipients(payload)
+    if not recipients:
+        return None
+    sender = str(payload.get("agent") or (message.get("author") or {}).get("login") or "?")
+    trusted = handoff.trusted(message, repo)
+    wake_val = payload.get("wake")
+    wake_flag = True if wake_val is None else bool(wake_val)
+    turn = payload.get("turn") if type(payload.get("turn")) is int else None
+    is_handoff = payload.get("kind") == "msg" and payload.get("handoff") is True
+    gave_up = payload.get("relayGaveUp")
+    terminal = trusted and (handoff.ack_of(message) or (
+        payload.get("kind") == "msg" and type(gave_up) is int and gave_up > 0))
+    number = message.get("on")
+    event_on = number if number is not None else payload.get("on")
+    if (trusted and payload.get("kind") == "msg" and "on" not in payload
+            and type(event_on) is int and event_on not in cache.load_mailboxes(repo)):
+        cache.remember_mailboxes(repo, [event_on])
+    return {
+        "id": message["id"],
+        "on": event_on,
+        "from": sender,
+        "to": list(recipients),
+        "resolvedTo": [],
+        "at": message.get("createdAt"),
+        "url": message.get("url") or "",
+        "text": _strip_send_heading(message.get("text") or ""),
+        "wake": wake_flag,
+        "handoff": is_handoff,
+        **({"handoffRecord": dict(message, text="")} if terminal else {}),
+        "turn": turn,
+        "trusted": trusted,
         "source": source,
     }
 
@@ -504,6 +524,7 @@ def wake_codex_queue(
 def wake_tmux(
     pane: str,
     socket_path: Optional[str],
+    harness: str,
     notice: str,
     runner: Runner,
     env: Dict[str, str],
@@ -519,10 +540,13 @@ def wake_tmux(
         if sock_err is not None:
             return "failed", sock_err
         base += ["-S", socket_path]
-    probe = _run_adapter(runner, base + ["display-message", "-p", "-t", pane, "#{pane_id}"], env, timeout, state_directory)
-    if probe.returncode != 0 or probe.stdout.strip() != pane:
-        return "not-listed", (probe.stderr or "tmux pane not found").strip()[:160]
-    send_text = _run_adapter(runner, base + ["send-keys", "-t", pane, "-l", "--", notice], env, timeout, state_directory)
+    # The agent may have exited and left a shell in the same pane.
+    probe = _run_adapter(runner, base + ["display-message", "-p", "-t", pane,
+                                         "#{pane_id} #{pane_current_command}"], env, timeout, state_directory)
+    if harness not in ("codex", "claude", "agy") or probe.returncode != 0 or probe.stdout.strip() != f"{pane} {harness}":
+        return "not-listed", "tmux pane is no longer running the registered agent"
+    literal = notice.replace("`", "")
+    send_text = _run_adapter(runner, base + ["send-keys", "-t", pane, "-l", "--", literal], env, timeout, state_directory)
     if send_text.returncode != 0:
         return "failed", (send_text.stderr or "tmux send-keys failed").strip()[:160]
     send_enter = _run_adapter(runner, base + ["send-keys", "-t", pane, "Enter"], env, timeout, state_directory)
@@ -630,6 +654,122 @@ def _already_read_by(repo: str, target: str, event_id: int, event_at: str) -> bo
     return event_dt < (cursor_dt - CURSOR_OVERLAP)
 
 
+class Delivery:
+    """One comment and local recipient, shared by send, watch and the handoff relay.
+
+    Only the check-and-reserve and the fenced completion hold the cache lock. A
+    crashed worker leaves a lease that expires after the adapter timeouts.
+    """
+
+    def __init__(self, repo: str, event: Dict[str, Any], target: str, now: dt.datetime,
+                 cfg: Dict[str, Any], handoff_attempt: int = 0):
+        self.repo, self.event, self.target = repo, event, target
+        self.key = f"{event['id']}:{target}"
+        self.now, self.cfg = now, cfg
+        self.handoff_attempt = handoff_attempt
+        self.token = ""
+        self.attempt = 0
+
+    @staticmethod
+    def _leased(entry: Any, now: float) -> bool:
+        expires = entry.get("expires") if isinstance(entry, dict) else None
+        return type(expires) in (int, float) and expires > now
+
+    def _blocked(self, state: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        prev = state["woken"].get(self.key, {})
+        if not isinstance(prev, dict) or type(prev.get("attempts", 0)) is not int:
+            return {"status": "skipped", "reason": "invalid-state"}
+        result = prev.get("result")
+        # A successful relay owns later unacknowledged retries (relay.json). It
+        # must never duplicate a successful fast adapter, or vice versa.
+        retry = self.handoff_attempt > 1 and prev.get("adapter") == "handoff-relay"
+        if result == "woken" and not retry:
+            return {"status": "skipped", "reason": result}
+        if not self.handoff_attempt:
+            if result in ("not-listed", "turn-cap", "already-read"):
+                return {"status": "skipped", "reason": result}
+            if prev.get("attempts", 0) >= MAX_ADAPTER_ATTEMPTS:
+                return {"status": "skipped", "reason": "max-attempts"}
+            due = prev.get("nextAttempt")
+            if type(due) in (int, float) and self.now.timestamp() < due:
+                return {"status": "backoff"}
+        now = time.time()
+        if self._leased(prev, now):
+            return {"status": "skipped", "reason": "in-flight"}
+        if self.event.get("handoff") and str(self.event["id"]) in cache.load_acked(self.repo):
+            return {"status": "skipped", "reason": "acknowledged"}
+        for row in cache.load_listeners(self.repo):
+            if (row["agent"] == self.target and row["on"] in (None, self.event.get("on"))
+                    and (not row.get("from") or identity.matches(row["from"], self.event.get("from") or ""))):
+                return {"status": "listener-active", "pid": row["pid"]}
+        if _already_read_by(self.repo, self.target, self.event["id"], self.event.get("at") or ""):
+            return {"status": "already-read"}
+        cooldown = self.cfg["cooldownSeconds"]
+        last = state["lastWakeByAgent"].get(self.target, 0)
+        if cooldown and last and self.now.timestamp() - last < cooldown:
+            return {"status": "cooldown"}
+        # Another comment for this recipient may still be running. Its success
+        # timestamp is not available until it finishes.
+        if cooldown and any(self._leased(row, now) and key.partition(":")[2] == self.target
+                            for key, row in state["woken"].items()):
+            return {"status": "cooldown"}
+        return None
+
+    def reserve(self, *, check_only: bool, relay_timeout: int) -> Optional[Dict[str, Any]]:
+        # Avoid rewriting the cache for every previously handled event on every pass.
+        blocked = self._blocked(cache.load_wake_state(self.repo))
+        if blocked or check_only:
+            return blocked
+
+        def claim(state: Dict[str, Any]) -> None:
+            nonlocal blocked
+            blocked = self._blocked(state)
+            if blocked:
+                return
+            entry = state["woken"].setdefault(self.key, {})
+            self.token = os.urandom(16).hex()
+            self.attempt = self.handoff_attempt or entry.get("attempts", 0) + 1
+            # Allow for Codex, three tmux commands, the custom command and cleanup.
+            entry.update(token=self.token, expires=time.time() + 90 + relay_timeout)
+
+        cache.update_wake_state(self.repo, claim)
+        if blocked:
+            return blocked
+        # Cache writes are best effort. Fail closed on lock timeout or a lost write.
+        if not self.token or cache.load_wake_state(self.repo)["woken"].get(self.key, {}).get("token") != self.token:
+            return {"status": "skipped", "reason": "reservation-failed"}
+        return None
+
+    def finish(self, adapter: str, result: str, detail: str) -> None:
+        def record(state: Dict[str, Any]) -> None:
+            woken = state["woken"]
+            current = woken.get(self.key, {})
+            if current.get("token") != self.token:
+                return  # A later worker reclaimed this lease.
+            del woken[self.key]
+            if self.handoff_attempt and result != "woken":
+                # Relay failures have their own durable backoff. Keep any fast
+                # adapter's previous result and retry budget intact.
+                del current["token"], current["expires"]
+                if current:
+                    woken[self.key] = current
+                return
+            entry = {"at": snapshot.iso(self.now), "adapter": adapter, "result": result,
+                     "attempts": self.attempt, "detail": detail}
+            if result == "failed":
+                entry["nextAttempt"] = self.now.timestamp() + FAILED_RETRY_BASE_SECONDS * 2 ** (self.attempt - 1)
+            if result == "woken":
+                last = state["lastWakeByAgent"]
+                last[self.target] = max(last.get(self.target, 0), self.now.timestamp())
+            woken[self.key] = entry
+            if len(woken) > 2000:
+                for key in list(woken)[:-1000]:
+                    if not self._leased(woken[key], time.time()):
+                        del woken[key]
+
+        cache.update_wake_state(self.repo, record)
+
+
 def dispatch_wakes(
     repo: str,
     event: Dict[str, Any],
@@ -647,7 +787,6 @@ def dispatch_wakes(
     env = dict(os.environ if env is None else env)
     cfg = settings(env)
     now_dt = now or snapshot.now_utc()
-    now_epoch = now_dt.timestamp()
     cap = cfg["maxTurns"] if max_turns is None else max_turns
     active_runner = runner if runner is not None else relay.default_runner
     comment_id = event.get("id")
@@ -666,8 +805,6 @@ def dispatch_wakes(
 
     endpoints = cache.load_endpoints(repo)
     sessions = cache.load_sessions(repo)
-    listeners = cache.load_listeners(repo)
-    wake_state = cache.load_wake_state(repo)
     sent_at = str(event.get("at") or snapshot.iso(now_dt))
     sent_hhmmss = (sent_at[11:19] + "Z") if len(sent_at) >= 19 else snapshot.iso(now_dt)[11:19] + "Z"
     notice = wake_notice(
@@ -682,105 +819,68 @@ def dispatch_wakes(
     for target in resolved_targets:
         if not target or target == event.get("from"):
             continue
-        woken_key = f"{comment_id}:{target}"
-        prev = (wake_state.get("woken") or {}).get(woken_key)
-        if isinstance(prev, dict):
-            if prev.get("result") in ("woken", "not-listed", "turn-cap", "already-read"):
-                outcomes.append({"agent": target, "status": "skipped", "reason": prev.get("result")})
-                continue
-            if int(prev.get("attempts") or 0) >= MAX_ADAPTER_ATTEMPTS:
-                outcomes.append({"agent": target, "status": "skipped", "reason": "max-attempts"})
-                continue
-            next_attempt = prev.get("nextAttempt")
-            if isinstance(next_attempt, (int, float)) and not isinstance(next_attempt, bool) and now_epoch < float(next_attempt):
-                outcomes.append({"agent": target, "status": "backoff"})
-                continue
-        if _already_read_by(repo, target, comment_id, sent_at):
-            outcomes.append({"agent": target, "status": "already-read"})
-            continue
-
-        listener = next(
-            (row for row in listeners
-             if row.get("agent") == target and (row.get("on") is None or row.get("on") == event.get("on"))),
-            None,
-        )
-        if listener is not None:
-            outcomes.append({"agent": target, "status": "listener-active", "pid": listener["pid"]})
-            continue
-
-        last_wake = float((wake_state.get("lastWakeByAgent") or {}).get(target) or 0.0)
-        if cfg["cooldownSeconds"] > 0 and last_wake > 0 and (now_epoch - last_wake) < cfg["cooldownSeconds"]:
-            outcomes.append({"agent": target, "status": "cooldown"})
-            continue
-
         endpoint = endpoints.get(target) or {}
         session = sessions.get(target) or {}
-        attempts = (prev.get("attempts", 0) if isinstance(prev, dict) else 0) + 1
-
-        if dry_run:
-            adapter = (
-                "codex-queue" if cfg["allowCodexQueue"] and endpoint.get("codexThread")
-                else "tmux" if cfg["allowTmux"] and endpoint.get("tmuxPane")
-                else "claude-relay" if allow_llm and cfg["allowClaudeRelay"] and session.get("name") and isinstance(event.get("on"), int)
-                else "custom" if cfg["customCommand"]
-                else None
-            )
-            outcomes.append({"agent": target, "status": "dry-run" if adapter else "no-endpoint", "adapter": adapter})
+        can_relay = allow_llm and cfg["allowClaudeRelay"] and session.get("name") and isinstance(event.get("on"), int)
+        chosen_adapter = (
+            "codex-queue" if cfg["allowCodexQueue"] and endpoint.get("codexThread")
+            else "tmux" if cfg["allowTmux"] and endpoint.get("tmuxPane")
+            else "claude-relay" if can_relay
+            else "custom" if cfg["customCommand"]
+            else None
+        )
+        delivery = Delivery(repo, event, target, now_dt, cfg)
+        blocked = delivery.reserve(check_only=dry_run or chosen_adapter is None,
+                                   relay_timeout=cfg["timeout"] if can_relay else 0)
+        if blocked:
+            outcomes.append(dict(blocked, agent=target))
+            continue
+        if dry_run or chosen_adapter is None:
+            outcomes.append({"agent": target, "status": "dry-run" if chosen_adapter else "no-endpoint",
+                             "adapter": chosen_adapter})
             continue
 
-        chosen_adapter: Optional[str] = None
-        status = "no-endpoint"
+        status = "failed"
         detail = ""
-
-        if cfg["allowCodexQueue"] and endpoint.get("codexThread"):
-            chosen_adapter = "codex-queue"
-            status, detail = wake_codex_queue(
-                endpoint["codexThread"], notice, active_runner, env, state_directory=state_directory,
-            )
-        if status != "woken" and cfg["allowTmux"] and endpoint.get("tmuxPane"):
-            chosen_adapter = "tmux"
-            status, detail = wake_tmux(
-                endpoint["tmuxPane"], endpoint.get("tmuxSocket"), notice, active_runner, env, state_directory=state_directory,
-            )
-        if status != "woken" and allow_llm and cfg["allowClaudeRelay"] and session.get("name") and isinstance(event.get("on"), int):
-            relay_dir = state_directory or relay.state_dir(repo, env)
-            chosen_adapter = "claude-relay"
-            status, detail = wake_claude_relay(
-                session["name"], comment_id, event["on"], attempts, bool(event.get("handoff")),
-                active_runner, env, relay_dir, cfg["model"], cfg["timeout"],
-            )
-        if status != "woken" and cfg["customCommand"]:
-            chosen_adapter = "custom"
-            status, detail = wake_custom(
-                cfg["customCommand"],
-                {
-                    "agent": target,
-                    "harness": endpoint.get("harness") or target.split("@", 1)[0],
-                    "session": session.get("name") or "",
-                    "codex_thread": endpoint.get("codexThread") or "",
-                    "tmux_pane": endpoint.get("tmuxPane") or "",
-                    "comment_id": str(comment_id),
-                    "number": str(event.get("on") or ""),
-                    "notice": notice,
-                },
-                active_runner, env, state_directory=state_directory,
-            )
-
-        if chosen_adapter is not None:
-            record_at = snapshot.iso(now_dt)
-
-            def _record(state: Dict[str, Any], _key=woken_key, _t=target, _ad=chosen_adapter, _st=status, _att=attempts, _det=detail) -> None:
-                entry: Dict[str, Any] = {"at": record_at, "adapter": _ad, "result": _st, "attempts": _att, "detail": _det}
-                if _st == "failed":
-                    entry["nextAttempt"] = now_epoch + FAILED_RETRY_BASE_SECONDS * (2 ** max(0, _att - 1))
-                state["woken"][_key] = entry
-                if _st == "woken":
-                    state["lastWakeByAgent"][_t] = now_epoch
-                if len(state["woken"]) > 2000:
-                    for old_key in list(state["woken"])[:-1000]:
-                        del state["woken"][old_key]
-
-            cache.update_wake_state(repo, _record)
+        try:
+            if cfg["allowCodexQueue"] and endpoint.get("codexThread"):
+                chosen_adapter = "codex-queue"
+                status, detail = wake_codex_queue(
+                    endpoint["codexThread"], notice, active_runner, env, state_directory=state_directory,
+                )
+            if status != "woken" and cfg["allowTmux"] and endpoint.get("tmuxPane"):
+                chosen_adapter = "tmux"
+                status, detail = wake_tmux(
+                    endpoint["tmuxPane"], endpoint.get("tmuxSocket"), endpoint.get("harness", ""),
+                    notice, active_runner, env, state_directory=state_directory,
+                )
+            if status != "woken" and can_relay:
+                relay_dir = state_directory or relay.state_dir(repo, env)
+                chosen_adapter = "claude-relay"
+                status, detail = wake_claude_relay(
+                    session["name"], comment_id, event["on"], delivery.attempt, bool(event.get("handoff")),
+                    active_runner, env, relay_dir, cfg["model"], cfg["timeout"],
+                )
+            if status != "woken" and cfg["customCommand"]:
+                chosen_adapter = "custom"
+                status, detail = wake_custom(
+                    cfg["customCommand"],
+                    {
+                        "agent": target,
+                        "harness": endpoint.get("harness") or target.split("@", 1)[0],
+                        "session": session.get("name") or "",
+                        "codex_thread": endpoint.get("codexThread") or "",
+                        "tmux_pane": endpoint.get("tmuxPane") or "",
+                        "comment_id": str(comment_id),
+                        "number": str(event.get("on") or ""),
+                        "notice": notice,
+                    },
+                    active_runner, env, state_directory=state_directory,
+                )
+        except Exception as error:  # one broken adapter must not stop delivery to other agents
+            status, detail = "failed", f"{type(error).__name__}: {str(error)[:160]}"
+        finally:
+            delivery.finish(chosen_adapter, status, detail)
         outcomes.append({"agent": target, "status": status, "adapter": chosen_adapter, "detail": detail})
     return outcomes
 
@@ -796,24 +896,32 @@ def poll_github_comments(
     now_fn: Optional[Callable[[], float]] = None,
     force: bool = False,
     snap: Optional[Dict[str, Any]] = None,
+    initial_since: Optional[dt.datetime] = None,
+    initial_events: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Coalesced ETag 304 conditional poll of `repos/{repo}/issues/comments`.
 
     Multiple processes share `poll.lock` and `poll.json` so at most one process polls per
-    `interval`. `304 Not Modified` responses spend zero GitHub rate-limit quota.
+    `interval`, except when a cold listener needs an earlier inbox window.
+    The first successful poll can also supply the waiting caller with its full
+    batch, even when a cold inbox spans more events than fit in the shared log.
     """
-    from .gh import AppAuthError, GitHubError
+    from .gh import AppAuthError, GitHubError, _next_link
 
     now_val = now_fn() if now_fn is not None else time.time()
-    if getattr(gh, "budget_low", None) or getattr(gh, "app_unavailable", None):
+    if getattr(gh, "app_unavailable", None):
         return {"polled": False, "reason": "stale", "newEvents": 0}
 
     with cache.poll_lock(repo, timeout_seconds=0.0) as acquired:
         if not acquired:
             return {"polled": False, "reason": "locked", "newEvents": 0}
         state = cache.load_poll_state(repo)
+        # A daemon can have polled only the last five minutes before the first
+        # listener asks for its inbox. Widen once under the same shared lock.
+        coverage = review.parse_time(state["coveredSince"] or state["anchor"])
+        widen = initial_since is not None and coverage is not None and snapshot.iso(initial_since) < snapshot.iso(coverage)
         effective_interval = interval if state.get("etagSupported", True) else max(interval, NO_ETAG_MIN_INTERVAL)
-        if not force and state["lastPollAt"] > 0 and (now_val - state["lastPollAt"]) < effective_interval:
+        if not force and not widen and state["lastPollAt"] > 0 and (now_val - state["lastPollAt"]) < effective_interval:
             return {
                 "polled": False,
                 "reason": "interval",
@@ -821,44 +929,76 @@ def poll_github_comments(
                 "nextIn": max(0.0, effective_interval - (now_val - state["lastPollAt"])),
             }
 
-        principal = gh.principal() if hasattr(gh, "principal") else budget.USER
-        reading = budget.current(repo, principal=principal) if principal else None
-        verdict, message = budget.decision("inbox", reading)
-        if verdict in (budget.LOW, budget.REFUSE):
-            return {"polled": False, "reason": "budget-low", "message": message, "newEvents": 0}
-
         now_dt = dt.datetime.fromtimestamp(now_val, tz=dt.timezone.utc)
-        if not state["anchor"]:
-            state["anchor"] = snapshot.iso(now_dt - INITIAL_POLL_LOOKBACK)
-        path = f"repos/{{repo}}/issues/comments?since={state['anchor']}&per_page=100"
-        try:
-            data, new_etag, not_modified, _headers = gh.rest_conditional(path, etag=state["etag"])
-        except (AppAuthError, GitHubError) as error:
+        cold = not state["anchor"]
+        if cold:
+            state["anchor"] = snapshot.iso(initial_since or now_dt - INITIAL_POLL_LOOKBACK)
+            state["etag"] = None
+        anchor = snapshot.iso(initial_since) if widen else state["anchor"]
+        path = f"repos/{{repo}}/issues/comments?since={anchor}&per_page=100"
+        # The first page can stay byte-for-byte identical while the tail grows.
+        # Drain the whole window before committing any cursor or validator.
+        page = 1
+        comments: Dict[int, Dict[str, Any]] = {}
+        while True:
+            # The CLI's startup verdict expires, and every response can change
+            # the shared budget (or identify the installation for the first time).
+            principal = gh.principal() if hasattr(gh, "principal") else budget.USER
+            budget_time = now_val if page == 1 else (now_fn or time.time)()
+            reading = budget.current(repo, principal=principal, now=budget_time) if principal else None
+            verdict, message = budget.decision("inbox", reading)
+            if verdict in (budget.LOW, budget.REFUSE):
+                if cold or page > 1:
+                    cache.save_poll_state(repo, state)
+                return {"polled": page > 1, "reason": "budget-low", "message": message, "newEvents": 0}
+            if getattr(gh, "budget_low", None):
+                gh.budget_low = None
             state["lastPollAt"] = now_val
-            cache.save_poll_state(repo, state)
-            return {"polled": True, "error": str(error), "newEvents": 0}
-
-        state["lastPollAt"] = now_val
-        state["pollCount"] += 1
-        if not_modified:
-            state["notModifiedCount"] += 1
-            if new_etag:
-                state["etag"] = new_etag
-            cache.save_poll_state(repo, state)
-            return {"polled": True, "notModified": True, "newEvents": 0, "etag": state["etag"]}
-
-        state["etagSupported"] = bool(new_etag)
-        comments = data if isinstance(data, list) else []
-        valid_comments = [c for c in comments if isinstance(c, dict) and type(c.get("id")) is int]
-        new_comments = sorted([c for c in valid_comments if c["id"] > state["lastCommentId"]], key=lambda c: c["id"])
+            try:
+                data, new_etag, not_modified, headers = gh.rest_conditional(
+                    path if page == 1 else f"{path}&page={page}",
+                    etag=state["etag"] if page == 1 and not widen else None,
+                )
+                has_next = bool(_next_link(headers.get("link")))
+                if not_modified and page == 1 and state["etag"]:
+                    if has_next:
+                        state["etag"] = None
+                        page += 1
+                        continue
+                    state["pollCount"] += 1
+                    state["notModifiedCount"] += 1
+                    state["etag"] = new_etag or state["etag"]
+                    cache.save_poll_state(repo, state)
+                    return {"polled": True, "notModified": True, "newEvents": 0, "etag": state["etag"]}
+                if not isinstance(data, list):
+                    raise GitHubError(f"Invalid GitHub comments page {page}")
+                if page == 1:
+                    state["etagSupported"] = bool(new_etag)
+                    state["etag"] = None
+                before = len(comments)
+                for comment in data:
+                    if not isinstance(comment, dict) or type(comment.get("id")) is not int or comment["id"] <= 0:
+                        raise GitHubError(f"Invalid comment on GitHub comments page {page}")
+                    comments[comment["id"]] = comment
+                if len(data) < 100 and not has_next:
+                    break
+                if len(comments) == before:
+                    raise GitHubError(f"GitHub comments pagination stalled on page {page}")
+                page += 1
+            except (AppAuthError, GitHubError) as error:
+                cache.save_poll_state(repo, state)
+                return {"polled": True, "error": str(error), "newEvents": 0}
 
         board = snap if snap is not None else cache.load_snapshot(repo, float("inf"))
-        prior_events = cache.read_events(repo)
+        prior_events = [ev for ev in cache.read_events(repo) if ev.get("trusted")]
         sessions = cache.load_sessions(repo)
         endpoints = cache.load_endpoints(repo)
         listeners = cache.load_listeners(repo)
-        added = 0
-        for comment in new_comments:
+        pending = []
+        for comment_id in sorted(comments):
+            if not widen and comment_id <= state["lastCommentId"]:
+                continue
+            comment = comments[comment_id]
             ev = event_from_comment(
                 comment, repo,
                 snap=board, sessions=sessions, endpoints=endpoints, listeners=listeners,
@@ -872,16 +1012,28 @@ def poll_github_comments(
                         endpoints=endpoints, listeners=listeners, now=now_dt,
                         mailbox_numbers=cache.load_mailboxes(repo),
                     )
-                cache.append_event(repo, ev)
-                prior_events.append(ev)
-                added += 1
-            state["lastCommentId"] = max(state["lastCommentId"], comment["id"])
+                pending.append(ev)
+                if ev.get("trusted"):
+                    prior_events.append(ev)
 
-        if len(valid_comments) >= 50:
-            parsed_times = [review.parse_time(c.get("created_at")) for c in valid_comments]
-            max_created = max((t for t in parsed_times if t is not None), default=now_dt)
-            state["anchor"] = snapshot.iso(max_created - CURSOR_OVERLAP)
-            state["etag"] = None
+        added = 0
+        if pending:
+            seq, added = cache.append_events(repo, pending)
+            if not seq:
+                cache.save_poll_state(repo, state)
+                return {"polled": True, "error": "Could not save comment events", "newEvents": 0}
+            if initial_events is not None and (widen or not state["pollCount"]):
+                initial_events.extend(pending)
+        if widen or not state["coveredSince"]:
+            state["coveredSince"] = anchor
+        state["anchor"] = anchor
+        state["pollCount"] += 1
+        state["lastCommentId"] = max(state["lastCommentId"], max(comments, default=0))
+
+        if page > 1 or len(comments) >= 50:
+            # Let a quiet burst age out of the overlap. Anchoring to the newest
+            # comment would keep re-fetching the same full pages indefinitely.
+            state["anchor"] = snapshot.iso(now_dt - CURSOR_OVERLAP)
         else:
             state["etag"] = new_etag
 
@@ -892,7 +1044,7 @@ def poll_github_comments(
             "polled": True,
             "notModified": False,
             "newEvents": added,
-            "totalSeen": len(valid_comments),
+            "totalSeen": len(comments),
             "etag": state["etag"],
         }
 
@@ -942,6 +1094,7 @@ def _matching_unread_events(
     *,
     since_dt: dt.datetime,
     seen_ids: Set[int],
+    initial_events: Sequence[Dict[str, Any]] = (),
     on_filter: Optional[int] = None,
     from_filter: Optional[str] = None,
     include_fyi: bool = False,
@@ -951,7 +1104,23 @@ def _matching_unread_events(
     if on_filter is not None:
         mine.add(on_filter)
     items: List[Dict[str, Any]] = []
-    for ev in cache.read_events(repo):
+    events = cache.read_events(repo)
+    known = seen_ids.union(ev.get("id") for ev in events if type(ev.get("id")) is int)
+    # A first poll can span more comments than the bounded local event log.
+    for event in initial_events:
+        if event["id"] not in known:
+            events.append(event)
+            known.add(event["id"])
+    for message in (snap or {}).get("messages") or []:
+        cid = message.get("id")
+        created = review.parse_time(message.get("createdAt"))
+        if type(cid) is not int or cid <= 0 or cid in known or created is None or created <= since_dt:
+            continue
+        event = _message_event(message, repo, "snapshot")
+        if event is not None:
+            events.append(event)
+            known.add(cid)
+    for ev in events:
         ev_id = ev.get("id")
         if type(ev_id) is not int or ev_id in seen_ids:
             continue
@@ -968,28 +1137,21 @@ def _matching_unread_events(
     return items
 
 
-def _advance_wait_cursor(repo: str, me: str, items: Sequence[Dict[str, Any]], now_dt: dt.datetime) -> None:
-    if not items:
-        return
-    old_cursor = cache.load_cursor(repo, me)
-    existing_ids = set(cache.load_seen_ids(repo, me))
-    for item in items:
-        if type(item.get("id")) is int:
-            existing_ids.add(item["id"])
-    # Retain only recent seen IDs within the overlap window where timestamps are available.
-    cutoff = now_dt - CURSOR_OVERLAP
-    keep: Set[int] = set()
-    id_times = {ev.get("id"): review.parse_time(ev.get("at")) for ev in cache.read_events(repo)}
-    for cid in existing_ids:
-        ts = id_times.get(cid)
-        if ts is None or ts >= cutoff:
-            keep.add(cid)
-    new_cursor = snapshot.iso(now_dt)
-    if old_cursor:
-        old_dt = review.parse_time(old_cursor)
-        if old_dt is not None and old_dt > now_dt:
-            new_cursor = old_cursor
-    cache.store_cursor(repo, me, new_cursor, sorted(keep))
+def _record_wait_delivery(repo: str, me: str, items: Sequence[Dict[str, Any]], since_dt: dt.datetime) -> None:
+    # Only a full inbox read can advance the watermark. A filtered wait skips FYIs,
+    # other senders, and review comments even when they predate a delivered item.
+    cursor = cache.load_cursor(repo, me) or snapshot.iso(since_dt + CURSOR_OVERLAP)
+    delivered = set(cache.load_seen_ids(repo, me))
+    delivered.update(item["id"] for item in items)
+    cache.store_cursor(repo, me, cursor, sorted(delivered))
+
+
+def _file_stamp(path: str) -> Optional[Tuple[int, int]]:
+    try:
+        st = os.stat(path)
+        return st.st_mtime_ns, st.st_size
+    except OSError:
+        return None
 
 
 def wait_for_messages(
@@ -1029,50 +1191,57 @@ def wait_for_messages(
         since_dt = started_dt - dt.timedelta(days=INBOX_DEFAULT_DAYS)
 
     snap = cache.load_snapshot(gh.repo, float("inf"))
-    cache.register_listener(gh.repo, me, pid, on=on_number, branch=branch, started_at=snapshot.iso(started_dt))
+    cache.register_listener(gh.repo, me, pid, on=on_number, branch=branch,
+                            started_at=snapshot.iso(started_dt), from_agent=from_agent)
     delivered_all: List[Dict[str, Any]] = []
-    last_stat: Optional[Tuple[int, int]] = None
+    initial_events: List[Dict[str, Any]] = []
+    last_stat = None
     last_poll_mono = -1e9
     deadline = (get_now() + timeout) if timeout > 0 else None
 
-    def current_stat() -> Optional[Tuple[int, int]]:
-        try:
-            st = os.stat(cache.events_path(gh.repo))
-            return (st.st_mtime_ns, st.st_size)
-        except OSError:
-            return None
-
     def check_now(force_check: bool = False) -> List[Dict[str, Any]]:
         nonlocal last_stat, snap
-        st = current_stat()
-        if not force_check and st == last_stat:
+        # A watcher can resolve a thread to this listener by refreshing only the board.
+        st = (_file_stamp(cache.events_path(gh.repo)), _file_stamp(cache.snapshot_path(gh.repo)))
+        if not force_check and not initial_events and st == last_stat:
             return []
         last_stat = st
         snap = cache.load_snapshot(gh.repo, float("inf")) or snap
-        return _matching_unread_events(
+        matches = _matching_unread_events(
             gh.repo, me, branch, snap,
-            since_dt=since_dt, seen_ids=seen_ids,
+            since_dt=since_dt, seen_ids=seen_ids, initial_events=initial_events,
             on_filter=on_number, from_filter=from_agent,
             include_fyi=include_fyi, any_author=any_author,
         )
+        initial_events.clear()
+        return matches
+
+    def poll() -> None:
+        # A cold wait needs the inbox window. A daemon alone only needs recent events.
+        initial_since = since_dt
+        if snap:
+            generated = review.parse_time(snap.get("generatedAt"))
+            if generated:
+                initial_since = max(since_dt, min(generated - CURSOR_OVERLAP, started_dt - INITIAL_POLL_LOOKBACK))
+        poll_github_comments(gh, gh.repo, interval=interval, now_fn=poll_wall,
+                             initial_since=initial_since, initial_events=initial_events, snap=snap)
 
     try:
         # 1. Check already-unread events first, and poll GitHub once if none are waiting locally.
         initial = check_now(force_check=True)
         if not initial:
-            poll_github_comments(gh, gh.repo, interval=interval, now_fn=poll_wall, force=True, snap=snap)
+            poll()
             last_poll_mono = get_now()
             initial = check_now(force_check=True)
 
         if initial:
-            now_dt = snapshot.now_utc()
             for item in initial:
                 seen_ids.add(item["id"])
                 delivered_all.append(item)
                 if on_item is not None:
                     on_item(item)
             if not peek:
-                _advance_wait_cursor(gh.repo, me, initial, now_dt)
+                _record_wait_delivery(gh.repo, me, initial, since_dt)
             if not stream:
                 cap_hit = any(type(i.get("turn")) is int and max_turns > 0 and i["turn"] >= max_turns for i in initial)
                 return {"status": "message", "items": initial, "turnCapReached": cap_hit}
@@ -1092,19 +1261,18 @@ def wait_for_messages(
 
             now_mono = get_now()
             if (now_mono - last_poll_mono) >= interval:
-                poll_github_comments(gh, gh.repo, interval=interval, now_fn=poll_wall, snap=snap)
+                poll()
                 last_poll_mono = now_mono
 
             found = check_now(force_check=False)
             if found:
-                now_dt = snapshot.now_utc()
                 for item in found:
                     seen_ids.add(item["id"])
                     delivered_all.append(item)
                     if on_item is not None:
                         on_item(item)
                 if not peek:
-                    _advance_wait_cursor(gh.repo, me, found, now_dt)
+                    _record_wait_delivery(gh.repo, me, found, since_dt)
                 if not stream:
                     cap_hit = any(type(i.get("turn")) is int and max_turns > 0 and i["turn"] >= max_turns for i in found)
                     return {"status": "message", "items": found, "turnCapReached": cap_hit}
@@ -1178,6 +1346,9 @@ class WatchDaemon:
         self.lines: List[str] = []
         self.recent_wakes: List[Dict[str, Any]] = []
         self._stop_requested = False
+        self._next_board_attempt = 0.0
+        self._routed: Set[int] = set()
+        self._checked_handoffs = False
 
     def say(self, text: str) -> None:
         self.lines.append(text)
@@ -1197,34 +1368,61 @@ class WatchDaemon:
             poll_res = poll_github_comments(self.gh, self.gh.repo, interval=self.interval, now_fn=lambda: now_val, snap=snap)
 
         board = snap if snap is not None else cache.load_snapshot(self.gh.repo, float("inf"))
-        if snap is None and sessions and (board is None or poll_res.get("newEvents", 0) > 0):
-            from .gh import AppAuthError, GitHubError
-            principal = self.gh.principal() if hasattr(self.gh, "principal") else budget.USER
-            verdict, _ = budget.decision("board", budget.current(self.gh.repo, principal=principal) if principal else None)
-            if verdict == budget.OK:
-                try:
-                    board = snapshot.build(self.gh)
-                    cache.store_snapshot(self.gh.repo, board)
-                except (AppAuthError, GitHubError):
-                    pass
         mailboxes = set(cache.load_mailboxes(self.gh.repo))
         window_cutoff = now_dt - dt.timedelta(minutes=settings(self.env)["windowMinutes"])
         events = cache.read_events(self.gh.repo)
+        active = [ev for ev in events if type(ev.get("id")) is int and ev.get("trusted") and ev.get("wake") is not False
+                  and (review.parse_time(ev.get("at")) or now_dt) >= window_cutoff]
+        # A different waiter may have performed the poll. Use the actual bus, not
+        # this pass's newEvents count, to decide whether ownership needs refreshing.
+        needs_relay = bool(sessions and self.allow_llm_relay)
+        routed = {ev["id"] for ev in active if (ev.get("handoff") and needs_relay)
+                  or any(addr.startswith("#") for addr in ev.get("to") or [])}
+        self._routed.intersection_update(routed)
+        pending = routed - self._routed
+        if board and board.get("cacheAgeSeconds", 0) <= self.max_age:
+            pending.difference_update(msg.get("id") for msg in board.get("messages") or [])
+            if needs_relay:
+                self._checked_handoffs = True
+        refresh = (pending and (sessions or endpoints or listeners)) or (needs_relay and not self._checked_handoffs)
+        if snap is None and refresh and now_val >= self._next_board_attempt:
+            from .gh import AppAuthError, GitHubError
+            self._next_board_attempt = now_val + self.interval
+            principal = self.gh.principal() if hasattr(self.gh, "principal") else budget.USER
+            reading = budget.current(self.gh.repo, principal=principal, now=now_val) if principal else None
+            if budget.decision("board", reading)[0] == budget.OK and not getattr(self.gh, "app_unavailable", None):
+                try:
+                    board = snapshot.build(self.gh)
+                    cache.store_snapshot(self.gh.repo, board)
+                    self._checked_handoffs = needs_relay
+                    pending.clear()
+                except (AppAuthError, GitHubError):
+                    pass
+        self._routed.update(routed - pending)
         wakes_sent: List[Dict[str, Any]] = []
+        # Terminal records can arrive after a snapshot, even during a hold on
+        # board refreshes. Preserve the author for the relay's own trust check.
+        records = [ev["handoffRecord"] for ev in events if ev.get("trusted") and ev.get("handoffRecord")]
+        finished = {handoff.ack_of(row) or row["payload"]["relayGaveUp"] for row in records}
+        if records and board:
+            messages = board.get("messages") or []
+            present = {msg.get("id") for msg in messages}
+            board = dict(board, messages=messages + [row for row in records if row["id"] not in present])
+        if board and any(ev.get("handoff") for ev in active):
+            finished.update(item["id"] for item in handoff.handoffs(board, now_dt)
+                            if item["acked"] or item["relayGaveUp"])
 
-        for ev in events:
-            created = review.parse_time(ev.get("at"))
-            if created is not None and created < window_cutoff:
+        for ev in active:
+            if ev["id"] in finished:
                 continue
-            if not ev.get("trusted") or ev.get("wake") is False:
-                continue
-            resolved = ev.get("resolvedTo")
-            if not resolved:
-                resolved = resolve_recipients(
-                    ev.get("to") or [], ev.get("on"), str(ev.get("from") or ""),
-                    snap=board, events=events, sessions=sessions, endpoints=endpoints,
-                    listeners=listeners, now=now_dt, mailbox_numbers=mailboxes,
-                )
+            # Do not launch a previous claimant if a refresh is pending. Explicit
+            # recipients and local listeners continue working during a budget hold.
+            routing_board = None if snap is None and ev["id"] in pending else board
+            resolved = resolve_recipients(
+                ev.get("to") or [], ev.get("on"), str(ev.get("from") or ""),
+                snap=routing_board, events=events, sessions=sessions, endpoints=endpoints,
+                listeners=listeners, now=now_dt, mailbox_numbers=mailboxes,
+            )
             local_targets = [t for t in resolved if t in sessions or t in endpoints or any(l.get("agent") == t for l in listeners)]
             if not local_targets:
                 continue
@@ -1253,7 +1451,7 @@ class WatchDaemon:
                 self.gh, self.post, runner=self.runner, env=self.env,
                 now=now_dt, me=self.me, read=self.read, state_directory=self.dir,
             )
-            rw._pass(board, dry_run)
+            rw.run(board, dry_run)
             relay_lines = [line for line in rw.lines if line != "nothing to relay"]
             self.lines.extend(relay_lines)
 
@@ -1291,9 +1489,24 @@ class WatchDaemon:
                     if once:
                         self.pass_once(snap=snap, dry_run=False)
                     else:
+                        # Keep local delivery responsive without decoding the full board,
+                        # rewriting relay state and fsyncing a heartbeat twice a second.
+                        paths = [path(self.gh.repo) for path in (
+                            cache.events_path, cache.snapshot_path, cache.sessions_path,
+                            cache.endpoints_path, cache.listeners_path, cache.acked_path,
+                        )]
+                        previous = None
+                        next_pass = 0.0
                         loops = 0
                         while not self._stop_requested:
-                            self.pass_once(snap=snap, dry_run=False)
+                            stamp = tuple(_file_stamp(path) for path in paths)
+                            now = self.now_fn()
+                            if stamp != previous or now >= next_pass:
+                                previous = stamp
+                                result = self.pass_once(snap=snap, dry_run=False)
+                                until_poll = result["poll"].get("nextIn", self.interval)
+                                next_pass = now + min(5.0, until_poll)
+                                del self.lines[:-100]
                             loops += 1
                             if max_loops is not None and loops >= max_loops:
                                 break
@@ -1354,7 +1567,7 @@ def install_watch_launchd(
     repo: str,
     coord_path: str,
     *,
-    interval: int = 15,
+    interval: float = 15,
     uninstall: bool = False,
     launch_agents_dir: Optional[str] = None,
     log_dir: Optional[str] = None,
@@ -1396,8 +1609,24 @@ def install_watch_launchd(
         "HOME": os.path.expanduser("~"),
         "COORD_REPO": repo,
     }
+    # launchd starts outside the checkout and does not inherit the installing shell.
+    # Keep the trust policy, adapter settings and local registries in the same namespace.
+    config_path = config.config_path()
+    if config_path:
+        env_vars["COORD_CONFIG"] = os.path.abspath(config_path)
+    for name in ("COORD_CACHE_DIR", "COORD_RELAY_STATE_DIR", "XDG_CACHE_HOME", "XDG_STATE_HOME"):
+        if os.environ.get(name):
+            env_vars[name] = os.path.abspath(os.path.expanduser(os.environ[name]))
+    for name in ("COORD_WAKE_MAX_TURNS", "COORD_WAKE_WINDOW_MINUTES", "COORD_WAKE_COOLDOWN",
+                 "COORD_WAKE_TMUX", "COORD_WAKE_CODEX_QUEUE", "COORD_WAKE_CLAUDE_RELAY",
+                 "COORD_RELAY_MODEL", "COORD_RELAY_TIMEOUT", "COORD_RELAY_MAX_ATTEMPTS",
+                 "COORD_RELAY_BACKOFF_MINUTES", "COORD_BUDGET_READ_FLOOR", "COORD_BUDGET_HARD_FLOOR",
+                 "COORD_BUDGET_USER_LIMIT", "COORD_BUDGET_APP_LIMIT"):
+        if os.environ.get(name):
+            env_vars[name] = os.environ[name]
     plist_data = {
         "Label": label,
+        "WorkingDirectory": os.getcwd(),
         "ProgramArguments": [python_exe, os.path.abspath(coord_path), "watch", "--interval", str(interval)],
         "EnvironmentVariables": env_vars,
         "KeepAlive": True,
@@ -1417,5 +1646,7 @@ def install_watch_launchd(
 
     if run_launchctl and shutil.which("launchctl"):
         subprocess.run(["launchctl", "bootout", f"{domain}/{label}"], capture_output=True)
-        subprocess.run(["launchctl", "bootstrap", domain, plist_path], check=False, capture_output=True)
+        result = subprocess.run(["launchctl", "bootstrap", domain, plist_path], capture_output=True, text=True)
+        if result.returncode:
+            raise RuntimeError(f"launchctl bootstrap failed ({result.returncode}): {result.stderr.strip()}")
     return {"action": "installed", "label": label, "plist": plist_path, "log": log_path, "interval": interval}

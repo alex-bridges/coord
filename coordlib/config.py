@@ -44,7 +44,7 @@ DEFAULTS = {
         "window_minutes": 30,        # rolling window for autonomous turn counting
         "cooldown_seconds": 5,       # minimum gap between active wakes to one recipient
         "poll_interval_seconds": 15, # conditional ETag poll cadence for remote/cloud messages
-        "allow_tmux": True,          # allow literal tmux send-keys wake when $TMUX_PANE is recorded
+        "allow_tmux": False,         # opt in to typing into a live agent's tmux pane
         "allow_codex_queue": True,   # allow `codex queue --thread` wake for Codex sessions
         "allow_claude_relay": True,  # allow isolated ListAgents/SendMessage relay for non-handoff msgs
         "custom_command": [],        # optional argv template for a custom local wake adapter

@@ -283,11 +283,11 @@ class ConditionalPollingTests(WakeTestBase):
         self.assertEqual(r4["reason"], "interval")
 
         # Budget low skips polling without error
-        self.gh.budget_low = "low"
+        cache.store_budget("o/r", {"core": {"remaining": 10, "used": 4990,
+                                             "at": t[0], "reset": int(t[0]) + 1800}})
         r5 = wake.poll_github_comments(self.gh, "o/r", interval=1.0, force=True, now_fn=lambda: t[0] + 100.0)
         self.assertFalse(r5["polled"])
-        self.assertEqual(r5["reason"], "stale")
-        del self.gh.budget_low
+        self.assertEqual(r5["reason"], "budget-low")
 
         # Held poll.lock skips cleanly
         with cache.poll_lock("o/r", timeout_seconds=1.0) as held:
@@ -478,16 +478,18 @@ class WakeAdaptersAndSecurityTests(WakeTestBase):
         def tmux_runner(argv, cwd, env, timeout):
             tmux_calls.append(argv)
             if argv[0] == "tmux" and "display-message" in argv:
-                return subprocess.CompletedProcess(argv, 0, "%9\n", "")
+                return subprocess.CompletedProcess(argv, 0, "%9 agy\n", "")
             return subprocess.CompletedProcess(argv, 0, "", "")
 
-        res_tmux = wake.dispatch_wakes(
-            "o/r", self._event(cid=9002), [AGENT_C],
-            runner=tmux_runner, env=env, now=T0 + dt.timedelta(seconds=20), state_directory=self.relay_dir,
-        )
+        with mock.patch.dict(config.get("wake"), allow_tmux=True):
+            res_tmux = wake.dispatch_wakes(
+                "o/r", self._event(cid=9002), [AGENT_C],
+                runner=tmux_runner, env=env, now=T0 + dt.timedelta(seconds=20), state_directory=self.relay_dir,
+            )
         self.assertEqual((res_tmux[0]["status"], res_tmux[0]["adapter"]), ("woken", "tmux"))
         self.assertEqual(tmux_calls[0][:6], ["tmux", "-S", "/tmp/tmux-sock", "display-message", "-p", "-t"])
         self.assertIn("-l", tmux_calls[1])
+        self.assertNotIn("`", tmux_calls[1][-1])
         self.assertEqual(tmux_calls[2][-1], "Enter")
 
     def test_claude_relay_non_handoff_and_custom_adapter_allow_agent_and_pane(self):
@@ -582,7 +584,9 @@ class CoordWaitCliTests(WakeTestBase):
 
         self.api.add(42, marker.compose("peek me", {"kind": "msg", "v": 1, "agent": AGENT_B, "to": [AGENT_A]}),
                      at=snapshot.iso(T0))
-        code, out, _ = self.run_cli(["wait", "--on", "42", "--peek", "--timeout", "1"], AGENT_A)
+        # A second waiter shares the poll interval. This message is now cached locally.
+        code, out, _ = self.run_cli(["wait", "--on", "42", "--peek", "--timeout", "1"], AGENT_A,
+                                    board=self.api.board())
         self.assertEqual(code, EXIT_OK)
         self.assertIn("peek me", out)
         self.assertIsNone(cache.load_cursor("o/r", AGENT_A))

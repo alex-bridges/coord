@@ -1,0 +1,95 @@
+"""Regression tests for paused conversations and actionable wait replies."""
+
+import datetime as dt
+import os
+import shlex
+import sys
+from unittest import mock
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import test_autonomous_wake as base
+from coordlib import EXIT_OK, cache, marker, snapshot, wake
+
+
+class WakeTurnTests(base.WakeTestBase):
+    def send(self, sender, *args, board=None):
+        code, out, err = self.run_cli(
+            ["send", *args, "hello"], sender, board=board,
+            env_extra={"COORD_WAKE_MAX_TURNS": "1", "COORD_SEND_AUTO_WAKE": "0"},
+        )
+        self.assertEqual(code, EXIT_OK, err)
+        payload = marker.decode(self.api.comments[-1]["body"])
+        if payload.get("turn", 0) > 1:
+            self.assertIn("PAUSED", out)
+        return payload.get("turn"), payload.get("wake", True)
+
+    def test_direct_cap_persists_for_followups_and_replies_until_fyi(self):
+        a, b = base.AGENT_A, base.AGENT_B
+        self.assertEqual(self.send(a, "--to", b), (1, True))
+        self.assertEqual(self.send(b, "--to", a), (2, False))
+        self.assertEqual(self.send(b, "--to", a), (2, False))
+        self.assertEqual(self.send(a, "--to", b), (3, False))
+        self.assertEqual(self.send(a, "--to", base.AGENT_C), (1, True))
+        self.assertEqual(self.send(b, "--to", a, "--fyi"), (None, False))
+        self.assertEqual(self.send(a, "--to", b), (1, True))
+
+    def test_issue_cap_survives_board_only_read_and_explicit_resets_work(self):
+        a, b = base.AGENT_A, base.AGENT_B
+        self.assertEqual(self.send(a, "--on", "42"), (1, True))
+        self.assertEqual(self.send(b, "--on", "42"), (2, False))
+        with mock.patch.dict(os.environ, {"COORD_CACHE_DIR": os.path.join(self.tmp.name, "peer")}):
+            self.assertEqual(self.send(a, "--on", "42", board=self.api.board()), (3, False))
+            for flag in ("--reset-turns", "--force-wake"):
+                self.assertEqual(self.send(b, "--on", "42", flag), (1, True))
+                self.assertEqual(self.send(a, "--on", "42"), (2, False))
+            self.assertEqual(self.send(b, "--on", "42", "--no-wake"), (None, False))
+            self.assertEqual(self.send(a, "--on", "42"), (1, True))
+
+    def test_human_input_and_expiry_reset_paused_turns(self):
+        at = snapshot.iso(base.T0)
+        event = {"id": 1, "on": 42, "at": at, "from": base.AGENT_A, "wake": False, "turn": 2}
+        state = {"lastHumanByAgent": {base.AGENT_B: at}}
+        self.assertEqual(wake.compute_turn("on:#42", base.AGENT_B, base.T0, None, [event], state, 30), 1)
+        later = base.T0 + dt.timedelta(minutes=31)
+        self.assertEqual(wake.compute_turn("on:#42", base.AGENT_B, later, None, [event], {}, 30), 1)
+
+    def test_direct_wait_replies_to_sender_even_with_a_cold_cache(self):
+        self.send(base.AGENT_A, "--to", base.AGENT_B)
+        with mock.patch.dict(os.environ, {"COORD_CACHE_DIR": os.path.join(self.tmp.name, "peer")}):
+            code, out, err = self.run_cli(["wait", "--timeout", "1"], base.AGENT_B)
+            self.assertEqual(code, EXIT_OK, err)
+            command = shlex.split(out.split("reply: coord ")[1].split(" (or ")[0])
+            self.assertEqual(command, ["send", "--to", base.AGENT_A, "..."])
+            code, _, err = self.run_cli(command, base.AGENT_B, env_extra={"COORD_SEND_AUTO_WAKE": "0"})
+            self.assertEqual(code, EXIT_OK, err)
+            self.assertEqual(marker.decode(self.api.comments[-1]["body"])["to"], [base.AGENT_A])
+
+    def test_wait_preserves_issue_reply_scope(self):
+        self.send(base.AGENT_A, "--on", "42", "--to", base.AGENT_B)
+        code, out, err = self.run_cli(["wait", "--on", "42", "--timeout", "1"], base.AGENT_B)
+        self.assertEqual(code, EXIT_OK, err)
+        self.assertIn('reply: coord send --on 42 "..."', out)
+        self.assertIn("keep listening: coord wait --on 42", out)
+
+    def test_wait_distinguishes_paused_and_explicit_fyi(self):
+        a, b = base.AGENT_A, base.AGENT_B
+        self.send(a, "--to", b)
+        self.send(b, "--to", a)
+        self.send(b, "--to", a, "--fyi")
+        code, out, err = self.run_cli(["wait", "--include-fyi", "--timeout", "1"], a)
+        self.assertEqual(code, EXIT_OK, err)
+        self.assertIn("turn 2 · wake paused", out)
+        self.assertEqual(out.count(" · fyi"), 1)
+
+    def test_mailbox_reply_never_suggests_shell_input_or_a_broadcast(self):
+        cache.remember_mailboxes(self.gh.repo, [1001])
+        for sender in ("alice@host;echo oops", "-f@host", "all", "codex@*"):
+            with self.subTest(sender=sender):
+                message = {"on": 1001, "from": sender}
+                result = {"status": "message", "items": [message], "turnCapReached": False}
+                with mock.patch.object(wake, "wait_for_messages", return_value=result):
+                    code, out, err = self.run_cli(["wait"], base.AGENT_B)
+                self.assertEqual(code, EXIT_OK, err)
+                self.assertNotIn("reply: coord send", out)
+                self.assertIn("keep listening: coord wait", out)
