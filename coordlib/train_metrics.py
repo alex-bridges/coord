@@ -158,14 +158,16 @@ def budget_remaining(gh: GitHub, now: dt.datetime, kind: str) -> int:
     return remaining
 
 
-def job_minutes(jobs: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
-    """Sum actual job intervals across all attempts, once per job id.
+def job_minutes(jobs: Sequence[Dict[str, Any]], *,
+                successes: Optional[Dict[str, List[float]]] = None) -> Dict[str, Any]:
+    """Sum actual runner intervals for one run, across all attempts.
 
-    GET .../jobs?filter=all includes earlier attempts. Queued time between jobs is
-    excluded; concurrent jobs add independently. Incomplete/missing timings make the
-    sum a measured lower bound. A skipped job used no runner.
+    GET .../jobs?filter=all can carry a completed job forward with a new ID.
+    Count that execution once, retaining parallel work and fresh retry intervals.
+    Collect successful durations separately for planning a passing batch.
     """
-    seen, by_runner = set(), defaultdict(float)
+    seen, executions = set(), set()
+    by_runner, by_job = defaultdict(float), defaultdict(float)
     missing, measured = 0, 0
     for index, job in enumerate(jobs):
         key = job.get("id", ("missing-id", index))
@@ -178,9 +180,23 @@ def job_minutes(jobs: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
         if job.get("status") != "completed" or not start or not end or end < start:
             missing += 1
             continue
-        by_runner[job.get("runner_name") or "unknown runner"] += (end - start).total_seconds() / 60
+        name, runner = job.get("name"), job.get("runner_name")
+        if not runner and not job.get("runner_id"):
+            # A cancelled job can report its entire queue wait as an interval.
+            missing += 1
+            continue
+        if name:
+            execution = (job.get("run_id"), name, runner, job.get("runner_id"), start, end)
+            if execution in executions:
+                continue
+            executions.add(execution)
+        minutes = (end - start).total_seconds() / 60
+        by_runner[runner or "unknown runner"] += minutes
+        by_job[name or "unknown job"] += minutes
+        if successes is not None and name and job.get("conclusion") == "success":
+            successes.setdefault(name, []).append(minutes)
         measured += 1
-    return {"minutes": sum(by_runner.values()), "byRunner": dict(by_runner), "measuredJobs": measured,
+    return {"minutes": sum(by_runner.values()), "byRunner": dict(by_runner), "byJob": dict(by_job), "measuredJobs": measured,
             "missingJobs": missing, "complete": bool(jobs) and missing == 0}
 
 
@@ -217,6 +233,8 @@ def report(gh: GitHub, days: int = 7, now: Optional[dt.datetime] = None) -> Dict
         elif event == "merged" and batch:
             merged.add((batch, payload.get("pr")))
     rows, runner_totals, class_totals = [], defaultdict(float), defaultdict(float)
+    job_totals = defaultdict(float)
+    successes: Dict[str, List[float]] = {}
     unavailable = []
     runs = sorted(runs, key=lambda run: run.get("id", 0), reverse=True)
     timed, timing_reads_available = 0, True
@@ -228,7 +246,7 @@ def report(gh: GitHub, days: int = 7, now: Optional[dt.datetime] = None) -> Dict
         if index < MAX_TIMED_RUNS and timing_reads_available:
             try:
                 pages = gh.rest_paginated(f"repos/{{repo}}/actions/runs/{run['id']}/jobs?filter=all&per_page=100")
-                timing = job_minutes([job for page in pages for job in page.get("jobs", [])])
+                timing = job_minutes([job for page in pages for job in page.get("jobs", [])], successes=successes)
                 timed += 1
             except GitHubError as error:
                 unavailable.append(f"run {run['id']}: {redact(str(error))[:160]}")
@@ -237,6 +255,8 @@ def report(gh: GitHub, days: int = 7, now: Optional[dt.datetime] = None) -> Dict
         if timing:
             for runner, minutes in timing["byRunner"].items():
                 runner_totals[runner] += minutes
+            for name, minutes in timing["byJob"].items():
+                job_totals[name] += minutes
             class_totals[kind] += timing["minutes"]
         receipt = latest.get(batch)
         if receipt and receipt.get("tip") != run.get("head_sha"):
@@ -264,7 +284,11 @@ def report(gh: GitHub, days: int = 7, now: Optional[dt.datetime] = None) -> Dict
                 waits[key] = min(waits.get(key, value), value)
             else:
                 queue_missing += 1
+    job_costs = {name: {"minutes": minutes, "successSamples": len(successes.get(name, [])),
+                        "medianSuccessMinutes": statistics.median(successes[name]) if name in successes else None}
+                 for name, minutes in sorted(job_totals.items(), key=lambda item: (-item[1], item[0]))}
     notes = ["Run cohort: runs created in the window; timings include all their attempts, not pipeline elapsed time.",
+             "Job totals count assigned executions once across attempts. Medians use successful executions only.",
              "Receipt outcomes and hold notices are events created in the window; a hold count is not a hold duration.",
              "Unknown historical plans charge heavy; minutes by batch class include every job, including light jobs.",
              "Runner roles and counterfactual CI savings are unavailable; minutes by runner use Actions runner names."]
@@ -283,7 +307,7 @@ def report(gh: GitHub, days: int = 7, now: Optional[dt.datetime] = None) -> Dict
             "totals": {"runs": len(rows), "attempts": sum(row["attempts"] for row in rows),
                        "retryAttempts": sum(row["attempts"] - 1 for row in rows),
                        "measuredRunnerMinutes": sum(runner_totals.values()), "runnerMinutesByRunner": dict(runner_totals),
-                       "runnerMinutesByBatchClass": dict(class_totals), "mergedPRs": len(merged),
+                       "runnerMinutesByBatchClass": dict(class_totals), "jobCosts": job_costs, "mergedPRs": len(merged),
                        "splitBatches": len(split_batches), "ejectedPRs": len(ejected),
                        "holdNoticesByClass": dict(Counter(hold[2] or "unknown" for hold in holds)),
                        "meanBatchOccupancy": statistics.mean(samples) if samples else None,
@@ -301,6 +325,12 @@ def report(gh: GitHub, days: int = 7, now: Optional[dt.datetime] = None) -> Dict
 def render(result: Dict[str, Any]) -> str:
     totals, coverage = result["totals"], result["coverage"]
     occupancy, wait = totals["meanBatchOccupancy"], totals["meanQueueWaitMinutes"]
+    costs = []
+    for name, cost in totals["jobCosts"].items():
+        median = cost["medianSuccessMinutes"]
+        typical = f"{median:.1f} min" if median is not None else "unavailable"
+        count = cost["successSamples"]
+        costs.append(f"  {name}  {cost['minutes']:.1f} min total, median {typical} ({count} success{'es' if count != 1 else ''})")
     return "\n".join([
         f"Train report: {result['since']} to {result['generatedAt']} ({result['apiCalls']} API calls)",
         f"{totals['runs']} runs / {totals['attempts']} attempts ({totals['retryAttempts']} retries); "
@@ -314,5 +344,5 @@ def render(result: Dict[str, Any]) -> str:
         f"Coverage: {coverage['runsMissingPlans']} runs missing plans; {coverage['runsMissingReceipts']} missing receipts; "
         f"{coverage['completedRunsMissingOutcomes']} completed runs missing terminal outcomes; "
         f"{coverage['membersMissingQueueTiming']} members missing queue timing",
-        *result["notes"], *coverage["unavailableTimings"],
+        *costs, *result["notes"], *coverage["unavailableTimings"],
     ])

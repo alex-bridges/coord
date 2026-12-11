@@ -335,9 +335,7 @@ def filter_snapshot(
     all_claims = snap.get("claims") or []
 
     def matches_path(files: List[str]) -> bool:
-        if not path_norm:
-            return True
-        return any(f == path_norm or f.startswith(path_norm + "/") or path_norm.startswith(f + "/") for f in files)
+        return not path_norm or bool(snapshot.overlapping(files, [path_norm]))
 
     def matches_claim(c: Dict[str, Any]) -> bool:
         if mine:
@@ -353,29 +351,26 @@ def filter_snapshot(
         return matches_path(list(c.get("files") or []))
 
     def matches_pr(pr: Dict[str, Any]) -> bool:
-        claim = next((c for c in all_claims
-                      if c.get("pr") == pr.get("number")
-                      or (c.get("branch") == pr.get("branch") and not pr.get("fromFork"))), None)
+        linked = [c for c in all_claims if c.get("pr") == pr["number"]]
+        owners = {str(c.get("human") or "").lower() for c in linked}
+        owners.add(str(pr.get("author") or "").lower())
         if mine:
             is_mine = (
                 (bool(branch) and pr.get("branch") == branch and not pr.get("fromFork"))
-                or (claim is not None and (claim.get("agent") == me
-                                           or (bool(human) and str(claim.get("human") or "").lower() == human)))
-                or (bool(human) and str(pr.get("author") or "").lower() == human)
+                or any(c.get("agent") == me for c in linked)
+                or (bool(human) and human in owners)
             )
             if not is_mine:
                 return False
-        if owner_lc:
-            pr_author = str(pr.get("author") or "").lower()
-            claim_human = str((claim or {}).get("human") or "").lower()
-            if pr_author != owner_lc and claim_human != owner_lc:
-                return False
-        return matches_path(list(pr.get("files") or []))
+        if owner_lc and owner_lc not in owners:
+            return False
+        return matches_path(pr["files"]) or any(matches_path(c["files"]) for c in linked)
 
     prs = [p for p in (snap.get("prs") or []) if matches_pr(p)]
     claims = [c for c in all_claims if matches_claim(c)]
     kept_pr_nums = {p["number"] for p in prs}
-    kept_items = {f"PR #{n}" for n in kept_pr_nums} | {f"claim #{c['issue']}" for c in claims}
+    # Use the overlap producer's labels, including the agent on unlinked claims.
+    kept_items = {label for label, _, _ in snapshot.work_items(prs, claims)}
     overlaps = [o for o in (snap.get("overlaps") or []) if o.get("a") in kept_items or o.get("b") in kept_items]
     train_entries = [t for t in (snap.get("train") or []) if t.get("pr") in kept_pr_nums]
     return dict(snap, prs=prs, claims=claims, overlaps=overlaps, train=train_entries), labels
@@ -1391,6 +1386,9 @@ def confirmed_add_head(args: argparse.Namespace, gh: GitHub, pr: Dict[str, Any])
 
 
 def cmd_train_add(args: argparse.Namespace, gh: GitHub) -> int:
+    if args.repair and not config.get("ci_recovery_lanes"):
+        print("coord: --repair requires ci_recovery_lanes in .coord/config.json", file=sys.stderr)
+        return EXIT_USAGE
     me = identity.agent_id()
     snap = get_snapshot(gh, 0)
     pr = next((p for p in snap["prs"] if p["number"] == args.pr), None)
@@ -1412,11 +1410,14 @@ def cmd_train_add(args: argparse.Namespace, gh: GitHub) -> int:
         f"Adding asserts this PR is not an owner-only carve-out; those carry `{needs_label}` until "
         f"the owner adds `{approved_label}`. A new push after this point takes the PR out of the train."
     )
+    if args.repair:
+        text += "\n\nRequested as a standalone repair of failing main, with the full recovery gate."
     # The head marker first, the label second: the label is what queues the PR, so it
     # must never exist without the record of the head it was added at (Codex on #989).
     human = identity.human_user()
     post_comment(gh, args.pr, text, {"kind": "train-add", "v": 1, "agent": me, "pr": args.pr, "head": head,
                                       **({"human": human} if human else {}),
+                                      **({"repair": True} if args.repair else {}),
                                       **({"fallback": args.owner_fallback} if args.owner_fallback else {})})
     train_step.ensure_labels(gh)
     gh.rest(f"repos/{{repo}}/issues/{args.pr}/labels", method="POST", body={"labels": [train.TRAIN_LABEL]})
@@ -2425,6 +2426,7 @@ def parser() -> argparse.ArgumentParser:
     add.add_argument("--note")
     add.add_argument("--head", type=head_sha, metavar="SHA",
                      help="the full 40-character SHA you pushed; refused unless GitHub shows it as the PR's head")
+    add.add_argument("--repair", action="store_true", help="test this reviewed head alone with the recovery gate when main is red")
     add.add_argument("--owner-fallback", help="the agent that hears the train's held/removed notices when you "
                      "have stopped (your dispatching lead)")
     add.set_defaults(func=cmd_train_add)

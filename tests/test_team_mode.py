@@ -90,6 +90,13 @@ class TeamConfigTests(unittest.TestCase):
         self.assertEqual([h["agent"] for h in hosts], ["conductor@b:c"])
         self.assertIsNotNone(lease.pause(comments, at(1), "org/repo"))
 
+    def test_reviewer_uses_case_insensitive_team_logins_and_still_excludes_bots(self):
+        self.write_cfg({"owner_logins": ["@Bob"], "reviewer_trigger": "@helper review"})
+        rows = [{"id": i, "user": {"login": name, "type": kind}, "author_association": "NONE",
+                 "html_url": "https://github.com/org/repo/pull/42", "body": "@helper review"}
+                for i, (name, kind) in enumerate([("bob", "User"), ("Bob", "Bot"), ("bob2", "User")], 1)]
+        self.assertEqual([r["id"] for r in reviewer.requests(rows)], [1])
+
 
 class HumanReviewAndSelfApproveTests(unittest.TestCase):
     HEAD = "a" * 40
@@ -218,6 +225,18 @@ class HumanReviewAndSelfApproveTests(unittest.TestCase):
 
         pr["reviewedBy"] = "bob"
         self.assertEqual(train.assess(pr)[0], train.READY)
+
+    def test_self_approval_guard_requires_attribution_on_cached_records(self):
+        self.write_cfg({"owner_logins": ["alice", "bob"], "disallow_self_approve": True})
+        pr = snapshot.summarize_pr(self.make_pr(author="alice", thumbs_up=False,
+                                               labels=["needs-owner", "owner-approved"]), repo="org/repo")
+        pr.update(ownerApprovedHead=self.HEAD, ownerApprovedBy="bob", reviewedHead=self.HEAD, reviewedBy="bob")
+        self.assertEqual(train.assess(pr)[0], train.READY)
+        for field in ("author", "reviewedBy", "ownerApprovedBy"):
+            with self.subTest(field=field):
+                partial = dict(pr)
+                del partial[field]
+                self.assertEqual(train.assess(partial)[:2], (train.HOLD, train.HOLD_PARTIAL_DATA))
 
     def test_count_human_review_threads_flag(self):
         threads = [

@@ -49,7 +49,7 @@ commits(last: 1) { nodes { commit {
     ... on StatusContext { context state }
   } } }
 } } }
-reviewThreads(first: 50) { totalCount pageInfo { hasNextPage endCursor } nodes { isResolved comments(first: 50) { totalCount nodes { author { login } } } } }
+reviewThreads(first: 50) { totalCount pageInfo { hasNextPage endCursor } nodes { isResolved comments(first: 50) { totalCount nodes { author { login __typename } } } } }
 latestOpinionatedReviews(first: 50) { totalCount nodes { state author { login __typename } commit { oid } submittedAt authorAssociation } }
 """
 
@@ -92,7 +92,7 @@ query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
     pullRequest(number: $number) {
       reviewThreads(first: 100, after: $cursor) {
         pageInfo { hasNextPage endCursor }
-        nodes { isResolved comments(first: 50) { totalCount nodes { author { login } } } }
+        nodes { isResolved comments(first: 50) { totalCount nodes { author { login __typename } } } }
       }
     }
   }
@@ -284,6 +284,16 @@ def _drop_nulls(connection: Optional[Dict[str, Any]]) -> None:
         connection["nodes"] = [n for n in connection["nodes"] if isinstance(n, dict)]
 
 
+def _reviews_incomplete(node: Dict[str, Any]) -> bool:
+    """A null entry can hide a blocking change request even if totalCount matches."""
+    reviews = node.get("latestOpinionatedReviews", {})
+    if reviews is None or truncated(reviews):
+        return True
+    return any(not isinstance(r, dict) or not r.get("state") or
+               (r["state"] == "CHANGES_REQUESTED" and not (r.get("author") or {}).get("login"))
+               for r in reviews.get("nodes") or [])
+
+
 def complete_pr_node(gh: GitHub, node: Dict[str, Any]) -> None:
     """Make every list in a PR node whole before any rule reads it.
 
@@ -304,6 +314,8 @@ def complete_pr_node(gh: GitHub, node: Dict[str, Any]) -> None:
     # commit, a review thread or its starter), the PR is held on partial data instead.
     for key in ("labels", "comments", "reactions", "closingIssuesReferences"):
         _drop_nulls(node.get(key))
+    if _reviews_incomplete(node):
+        incomplete.append("reviews")
     if truncated(node.get("closingIssuesReferences")):
         # Unlike files/labels/comments/reactions, this one can't be re-read over REST
         # without losing fidelity: rest_pr_node can only recover a body "Closes #N"
@@ -363,6 +375,8 @@ def complete_pr_node(gh: GitHub, node: Dict[str, Any]) -> None:
         # A null thread could hide an unanswered finding, and a null comment shifts which
         # one started its thread: neither can be guessed around.
         incomplete.append("review threads (GitHub returned an empty thread or comment)")
+    elif truncated(threads):
+        incomplete.append("review threads")
     elif any(truncated(t.get("comments")) for t in thread_nodes):
         incomplete.append("review-thread comments (a thread longer than 50)")
     node["incomplete"] = incomplete
@@ -569,28 +583,37 @@ def _upper(value: Optional[str]) -> Optional[str]:
 
 def rest_review_threads(comments: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Review threads rebuilt from review comments: a reply's in_reply_to_id names the
-    thread's first comment. REST cannot say whether a thread was resolved, so every
-    thread counts as unresolved; the house rule replies to every finding, so a
-    replied thread still reads as answered."""
+    thread's first comment. REST does not expose resolution. A reply can still
+    establish that a thread was answered."""
     threads: Dict[int, List[Dict[str, Any]]] = {}
     for comment in sorted(comments, key=lambda c: (c.get("created_at") or "", c.get("id") or 0)):
         root = comment.get("in_reply_to_id") or comment.get("id")
         threads.setdefault(root, []).append(comment)
-    return [{"isResolved": False,
-             "comments": {"nodes": [{"author": {"login": (c.get("user") or {}).get("login")}} for c in thread]}}
+    return [{"isResolved": None,
+             "comments": {"nodes": [{"author": {"login": (c.get("user") or {}).get("login"),
+                                               "__typename": (c.get("user") or {}).get("type")}} for c in thread]}}
             for thread in threads.values()]
 
 
 def rest_opinionated_reviews(reviews: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """Reduce REST PR reviews to GraphQL's `latestOpinionatedReviews` shape per non-bot reviewer."""
+    """Reduce REST reviews per non-bot reviewer. Keep any unreadable blockers
+    in totalCount so the same partial-data guard applies as on GraphQL."""
     latest: Dict[str, Dict[str, Any]] = {}
-    for item in sorted(reviews, key=lambda r: (r.get("submitted_at") or "", r.get("id") or 0)):
+    missing = 0
+    for item in sorted(reviews, key=lambda r: ((r or {}).get("submitted_at") or "", (r or {}).get("id") or 0)):
+        if not item or not item.get("state"):
+            missing += 1
+            continue
         user = item.get("user") or {}
         login = str(user.get("login") or "")
         utype = str(user.get("type") or "")
-        if not login or review.is_bot(login) or utype == "Bot":
-            continue
         state = str(item.get("state") or "").upper()
+        if review.is_bot(login) or utype == "Bot":
+            continue
+        if not login:
+            if state == "CHANGES_REQUESTED":
+                missing += 1
+            continue
         key = login.lower()
         if state == "DISMISSED":
             latest.pop(key, None)
@@ -603,7 +626,7 @@ def rest_opinionated_reviews(reviews: List[Dict[str, Any]]) -> Dict[str, Any]:
                 "authorAssociation": item.get("author_association"),
             }
     nodes = list(latest.values())
-    return {"totalCount": len(nodes), "nodes": nodes}
+    return {"totalCount": len(nodes) + missing, "nodes": nodes}
 
 
 def rest_pr_node(gh: GitHub, pull: Dict[str, Any]) -> Dict[str, Any]:
@@ -696,14 +719,20 @@ def summarize_pr(pr: Dict[str, Any], repo: Optional[str] = None) -> Dict[str, An
     incomplete = list(pr.get("incomplete") or [])
     if truncated(files):
         incomplete.append("changed files")
-    if truncated(pr.get("latestOpinionatedReviews")):
+    if "reviews" not in incomplete and _reviews_incomplete(pr):
         incomplete.append("reviews")
+    author = str((pr.get("author") or {}).get("login") or "")
+    if config.get("disallow_self_approve") and not author:
+        incomplete.append("PR author (required to exclude self-approval)")
+    findings, missing_resolution = review.finding_status(pr)
+    if missing_resolution:
+        incomplete.append("human review threads (REST omits resolution status, check via GraphQL)")
     trusted = trusted_attesters(repo) if repo else frozenset(login.lower() for login in train.owner_logins())
     return {
         "number": pr["number"],
         "title": pr.get("title", ""),
         "url": pr.get("url"),
-        "author": str(((pr.get("author") or {}).get("login")) or ""),
+        "author": author,
         "branch": pr.get("headRefName"),
         "head": pr.get("headRefOid"),
         "base": pr.get("baseRefName"),
@@ -721,7 +750,7 @@ def summarize_pr(pr: Dict[str, Any], repo: Optional[str] = None) -> Dict[str, An
         "ci": review.ci_state(pr),
         "codex": review.codex_state(pr),
         "humanReviews": review.human_reviews(pr, trusted),
-        "unansweredFindings": review.unanswered_findings(pr),
+        "unansweredFindings": findings,
         "incomplete": incomplete,
     }
 

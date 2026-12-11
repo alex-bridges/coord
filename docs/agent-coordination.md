@@ -133,10 +133,11 @@ inspects the token). The proxy also refuses paths it cannot canonicalize: numeri
 `repositories/<id>/…` paths (GitHub writes its next-page links that way; `coord` rewrites
 them to `repos/<owner>/<name>/…`) and paths ending in `/`. It refuses GraphQL with HTTP 403,
 so `coord` reads through REST instead: at once when `CLAUDE_CODE_REMOTE=true`, after the
-first 403 anywhere else, or always with `COORD_REST_ONLY=1`. The REST path builds the same
-PR data the GraphQL query returns, so every rule is computed once. It costs about seven
-calls per open PR instead of one query, so it is not the default. REST cannot tell whether a
-review thread was resolved; there a thread counts as answered only if someone replied.
+first 403 anywhere else, or always with `COORD_REST_ONLY=1`. REST uses several
+calls per open PR and cannot report whether someone resolved a review thread.
+When `count_human_review_threads` is enabled and a human thread has no qualifying
+reply, the train holds for incomplete data. Refresh from a GraphQL-capable
+checkout to verify resolution. For bot findings, the REST path checks for a reply.
 
 Exit codes: `0` success, `1` usage, `2` conflict (someone else holds the claim, or
 you lost a simultaneous claim), `3` GitHub or `gh` error, `4` not found, `5` the API
@@ -736,6 +737,12 @@ personal account, so the train is built from Actions parts
    initial actor is `github-actions[bot]`); someone's narrower dispatch on the same commit
    never moves trunk, and `coord ci` refuses `train/` branches.
 
+   A live step retires a batch when trunk advances, a member head changes, or a member
+   leaves the queue, becomes a draft or changes base. It checks for an already-promoted
+   tip first so interrupted cleanup can finish. It records the decision before asking
+   Actions to cancel the train's own gate. A failed cancellation keeps the branch for
+   another attempt. No stale result can split or eject the replacement PRs.
+
    **Light before heavy, bounded:** if `lane_classifier` is configured, trunk's own
    selector script classifies each ready PR as light or heavy, and a batch never mixes the
    two. When both are ready, at most one light batch may go ahead of the oldest ready heavy
@@ -755,6 +762,12 @@ personal account, so the train is built from Actions parts
    is re-run once; then a multi-PR batch is split (each PR labelled `train:solo` and tested
    alone) and a lone PR is taken out with a comment naming the failed jobs. Every re-run
    reserves an attempt from the daily budget.
+
+   A build step may tag a source diagnostic with `::error::coord:compile: ` followed by
+   its repository path, line, column, severity and compiler message. When all failed
+   non-aggregate jobs report recognized diagnostics, a failed run can proceed directly
+   to the shared-base check and isolation. Mixed failures, warnings and bare exit codes
+   retain the normal retry. See `_COMPILE_DIAGNOSTIC` for the accepted messages.
 
 Each workflow run is one step and never waits on a gate. It is woken by `coord train add`,
 by the CI workflow's wake job at the end of each batch's CI (since `workflow_run` does not
@@ -795,6 +808,34 @@ an attempt; unknown historical classifications charge the heavy pool.
 `coord train report --days N` is an explicit one-shot report showing queue-to-batch waiting
 samples, batch occupancy, attempts/retries, split/ejection/merge receipts, hold notices,
 actual job minutes by runner and batch class, and API calls used to build the report.
+Use `totals.jobCosts` to compare successful job medians and sample counts before
+grouping work with shared checks. A completed job carried forward on retry counts
+once. The total sums assigned runner time, so parallel work adds up.
+
+### Recovering a broken base
+
+With `ci_recovery_lanes` set to `"all"`, only a green push on the exact trunk commit
+or the train's own successful live receipt for a covered tip permits a normal diff
+gate. Scheduled runs and manual diagnostics cannot clear a failed push. The train
+waits for an active push. Without usable evidence it reserves a heavy attempt for
+the full suite on the combined tree, including changes inherited from trunk. The
+plan records this choice. Before retrying or promoting a diff, the train checks
+the exact base again. A pending push pauses the decision. A red or unverified
+base retires the diff and preserves its queue entries. A full batch takes ready
+PRs in queue order and respects solo isolation.
+
+For a failed push, identify the failing job on trunk and assign a repair or revert
+to one owner. After review, submit that PR with
+`coord train add 123 --repair --head <full-sha>`. A repair request must come from
+the configured owner or a trusted app. The oldest eligible repair runs alone.
+The label, head, review, approval, branch, budget and final promotion checks still
+apply. A repair that repeatedly fails the same job as trunk leaves the queue for
+its owner to fix. Other PRs retain their places. On a healthy base, ordinary queue
+rules apply.
+
+The conductor keeps unhandled train notices within the next leader's inbox
+window if it fails after reading them. A takeover may deliver a notice again.
+Check the current head before acting on it.
 
 ## The conductor
 

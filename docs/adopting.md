@@ -127,6 +127,11 @@ Full example (all optional features enabled; adjust names and paths to your repo
 ```
 
 - `ci_lanes`: passed as the `lanes` input when dispatching `ci_workflow` (omit if your CI workflow takes no `workflow_dispatch` inputs).
+- Set `ci_recovery_lanes` to `"all"` only if your CI workflow accepts `lanes=all`
+  and runs every required check, including checks nested inside jobs. This enables
+  [base verification and standalone repairs](agent-coordination.md#recovering-a-broken-base).
+  Configure a trusted app login if your app posts queue records. Wake the train
+  on pushes to trunk and again at push CI completion. Keep a scheduled backstop.
 - `verdict_job` / `wake_job`: optional aggregate jobs in your CI workflow excluded when diagnosing which underlying job failed.
 - `ignored_check_prefixes`: optional status/check prefixes (e.g. legacy external CI) to ignore in PR CI readiness.
 
@@ -329,7 +334,9 @@ threads, global outages). When two or more humans run agents in one repository:
      conductor controls, and handoff/mailbox posts are trusted (merged with `owner_login`).
    - `count_human_review_threads`: counts unresolved inline review threads started by a human
      reviewer (other than the PR author) as `unansweredFindings` until another human replies or
-     the thread is resolved.
+     the thread is resolved. REST cannot verify resolution without a reply.
+     The train holds for incomplete data in that case. Use a GraphQL-capable
+     checkout to verify resolution.
    - `accept_github_approvals`: accepts a native GitHub `APPROVED` review at the PR's exact head
      from a login in `owner_logins` (merged with `owner_login`) as satisfying the train's review
      gate. Native `CHANGES_REQUESTED` reviews from trusted maintainers or `OWNER`/`MEMBER`/
@@ -337,6 +344,8 @@ threads, global outages). When two or more humans run agents in one repository:
      superseded.
    - `disallow_self_approve`: prevents a PR author from self-approving or self-attesting their own
      PR via GitHub reviews, `coord train approve`, or `coord train review`.
+     Missing author or attester information holds the PR for a fresh snapshot.
+     Only the GitHub account counts for approval. `COORD_USER` is for attribution.
 
 2. **Attribute work and scope outages per developer:**
    - Set `COORD_USER=<github-login>` in each developer's shell profile or agent environment so
