@@ -24,11 +24,12 @@ from __future__ import annotations
 
 import datetime as dt
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, FrozenSet, List, Optional, Tuple
 
 from . import config
 
 CODEX_LOGINS = frozenset({"chatgpt-codex-connector", "chatgpt-codex-connector[bot]"})
+TRUSTED_REVIEW_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 
 # CANCELLED is absent on purpose: a cancelled check is a superseded run, not a red.
 _FAILED = {"FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED", "ERROR"}
@@ -132,9 +133,49 @@ def codex_state(pr: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def unanswered_findings(pr: Dict[str, Any]) -> int:
+def human_reviews(pr: Dict[str, Any], trusted_logins: FrozenSet[str] = frozenset()) -> Dict[str, List[str]]:
+    """Summarize latest opinionated GitHub reviews by non-bot users.
+
+    `changesRequestedBy`: trusted logins or OWNER/MEMBER/COLLABORATOR reviewers whose
+    latest opinionated review is CHANGES_REQUESTED.
+    `approvedAtHeadBy`: trusted logins whose latest opinionated review is APPROVED on
+    the PR's current head commit.
+    """
+    head = str(pr.get("headRefOid") or "").lower()
+    disallow_self = bool(config.get("disallow_self_approve"))
+    pr_author = str((pr.get("author") or {}).get("login") or "").lower()
+    changes: set = set()
+    approved: set = set()
+    for node in _nodes(pr.get("latestOpinionatedReviews")):
+        author = node.get("author") or {}
+        login = str(author.get("login") or "")
+        if not login or is_bot(login) or author.get("__typename") == "Bot":
+            continue
+        state = str(node.get("state") or "").upper()
+        association = str(node.get("authorAssociation") or "").upper()
+        is_trusted = login.lower() in trusted_logins
+        if state == "CHANGES_REQUESTED" and (is_trusted or association in TRUSTED_REVIEW_ASSOCIATIONS):
+            changes.add(login)
+        elif state == "APPROVED" and is_trusted and head:
+            if disallow_self and (not pr_author or login.lower() == pr_author):
+                continue
+            commit_oid = str(((node.get("commit") or {}).get("oid")) or "").lower()
+            if commit_oid == head:
+                approved.add(login)
+    return {"changesRequestedBy": sorted(changes), "approvedAtHeadBy": sorted(approved)}
+
+
+def unanswered_findings(pr: Dict[str, Any], *, include_human: Optional[bool] = None) -> int:
+    return finding_status(pr, include_human=include_human)[0]
+
+
+def finding_status(pr: Dict[str, Any], *, include_human: Optional[bool] = None) -> Tuple[int, bool]:
+    """Count findings and report whether a missing human-thread resolution affects eligibility."""
     threads = _nodes(pr.get("reviewThreads"))
+    count_human = bool(config.get("count_human_review_threads")) if include_human is None else include_human
+    pr_author = str(((pr.get("author") or {}).get("login")) or "").lower()
     count = 0
+    missing_resolution = False
     for thread in threads:
         if thread.get("isResolved"):
             continue
@@ -146,14 +187,20 @@ def unanswered_findings(pr: Dict[str, Any]) -> int:
             # count it rather than let a null hide a finding (Codex on #1218).
             count += 1
             continue
-        starter = (comments[0].get("author") or {}).get("login")
-        if not is_bot(starter):
+        first = comments[0].get("author") or {}
+        starter = first.get("login") or ""
+        bot_thread = is_bot(starter) or first.get("__typename") == "Bot"
+        if not bot_thread and (not count_human or (pr_author and starter.lower() == pr_author)):
             continue
-        replies = ((c.get("author") or {}).get("login") for c in comments[1:] if isinstance(c, dict))
-        answered = any(login and not is_bot(login) for login in replies)
-        if not answered:
+        replies = ((c.get("author") or {}) for c in comments[1:] if isinstance(c, dict))
+        if any(a.get("login") and not is_bot(a["login"]) and a.get("__typename") != "Bot"
+               and a["login"].lower() != starter.lower() for a in replies):
+            continue
+        if not bot_thread and thread.get("isResolved") is None:
+            missing_resolution = True
+        else:
             count += 1
-    return count
+    return count, missing_resolution
 
 
 def is_ignored_check(name: Optional[str]) -> bool:

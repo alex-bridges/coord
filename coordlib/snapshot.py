@@ -34,6 +34,7 @@ WAITING_RUN_STATUSES = ("queued", "waiting", "requested", "pending")
 
 PR_FIELDS = """
 number title url isDraft isCrossRepository headRefName headRefOid baseRefName createdAt updatedAt mergeable
+author { login }
 labels(first: 100) { totalCount nodes { name } }
 files(first: 100) { totalCount nodes { path changeType } }
 reactions(first: 100) { totalCount nodes { content createdAt user { login } } }
@@ -48,7 +49,8 @@ commits(last: 1) { nodes { commit {
     ... on StatusContext { context state }
   } } }
 } } }
-reviewThreads(first: 50) { totalCount pageInfo { hasNextPage endCursor } nodes { isResolved comments(first: 50) { totalCount nodes { author { login } } } } }
+reviewThreads(first: 50) { totalCount pageInfo { hasNextPage endCursor } nodes { isResolved comments(first: 50) { totalCount nodes { author { login __typename } } } } }
+latestOpinionatedReviews(first: 50) { totalCount nodes { state author { login __typename } commit { oid } submittedAt authorAssociation } }
 """
 
 PRS_QUERY = """
@@ -90,7 +92,7 @@ query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
     pullRequest(number: $number) {
       reviewThreads(first: 100, after: $cursor) {
         pageInfo { hasNextPage endCursor }
-        nodes { isResolved comments(first: 50) { totalCount nodes { author { login } } } }
+        nodes { isResolved comments(first: 50) { totalCount nodes { author { login __typename } } } }
       }
     }
   }
@@ -282,6 +284,16 @@ def _drop_nulls(connection: Optional[Dict[str, Any]]) -> None:
         connection["nodes"] = [n for n in connection["nodes"] if isinstance(n, dict)]
 
 
+def _reviews_incomplete(node: Dict[str, Any]) -> bool:
+    """A null entry can hide a blocking change request even if totalCount matches."""
+    reviews = node.get("latestOpinionatedReviews", {})
+    if reviews is None or truncated(reviews):
+        return True
+    return any(not isinstance(r, dict) or not r.get("state") or
+               (r["state"] == "CHANGES_REQUESTED" and not (r.get("author") or {}).get("login"))
+               for r in reviews.get("nodes") or [])
+
+
 def complete_pr_node(gh: GitHub, node: Dict[str, Any]) -> None:
     """Make every list in a PR node whole before any rule reads it.
 
@@ -302,6 +314,8 @@ def complete_pr_node(gh: GitHub, node: Dict[str, Any]) -> None:
     # commit, a review thread or its starter), the PR is held on partial data instead.
     for key in ("labels", "comments", "reactions", "closingIssuesReferences"):
         _drop_nulls(node.get(key))
+    if _reviews_incomplete(node):
+        incomplete.append("reviews")
     if truncated(node.get("closingIssuesReferences")):
         # Unlike files/labels/comments/reactions, this one can't be re-read over REST
         # without losing fidelity: rest_pr_node can only recover a body "Closes #N"
@@ -361,6 +375,8 @@ def complete_pr_node(gh: GitHub, node: Dict[str, Any]) -> None:
         # A null thread could hide an unanswered finding, and a null comment shifts which
         # one started its thread: neither can be guessed around.
         incomplete.append("review threads (GitHub returned an empty thread or comment)")
+    elif truncated(threads):
+        incomplete.append("review threads")
     elif any(truncated(t.get("comments")) for t in thread_nodes):
         incomplete.append("review-thread comments (a thread longer than 50)")
     node["incomplete"] = incomplete
@@ -567,16 +583,50 @@ def _upper(value: Optional[str]) -> Optional[str]:
 
 def rest_review_threads(comments: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Review threads rebuilt from review comments: a reply's in_reply_to_id names the
-    thread's first comment. REST cannot say whether a thread was resolved, so every
-    thread counts as unresolved; the house rule replies to every finding, so a
-    replied thread still reads as answered."""
+    thread's first comment. REST does not expose resolution. A reply can still
+    establish that a thread was answered."""
     threads: Dict[int, List[Dict[str, Any]]] = {}
     for comment in sorted(comments, key=lambda c: (c.get("created_at") or "", c.get("id") or 0)):
         root = comment.get("in_reply_to_id") or comment.get("id")
         threads.setdefault(root, []).append(comment)
-    return [{"isResolved": False,
-             "comments": {"nodes": [{"author": {"login": (c.get("user") or {}).get("login")}} for c in thread]}}
+    return [{"isResolved": None,
+             "comments": {"nodes": [{"author": {"login": (c.get("user") or {}).get("login"),
+                                               "__typename": (c.get("user") or {}).get("type")}} for c in thread]}}
             for thread in threads.values()]
+
+
+def rest_opinionated_reviews(reviews: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Reduce REST reviews per non-bot reviewer. Keep any unreadable blockers
+    in totalCount so the same partial-data guard applies as on GraphQL."""
+    latest: Dict[str, Dict[str, Any]] = {}
+    missing = 0
+    for item in sorted(reviews, key=lambda r: ((r or {}).get("submitted_at") or "", (r or {}).get("id") or 0)):
+        if not item or not item.get("state"):
+            missing += 1
+            continue
+        user = item.get("user") or {}
+        login = str(user.get("login") or "")
+        utype = str(user.get("type") or "")
+        state = str(item.get("state") or "").upper()
+        if review.is_bot(login) or utype == "Bot":
+            continue
+        if not login:
+            if state == "CHANGES_REQUESTED":
+                missing += 1
+            continue
+        key = login.lower()
+        if state == "DISMISSED":
+            latest.pop(key, None)
+        elif state in ("APPROVED", "CHANGES_REQUESTED"):
+            latest[key] = {
+                "state": state,
+                "author": {"login": login, "__typename": "User"},
+                "commit": {"oid": item.get("commit_id")},
+                "submittedAt": item.get("submitted_at"),
+                "authorAssociation": item.get("author_association"),
+            }
+    nodes = list(latest.values())
+    return {"totalCount": len(nodes) + missing, "nodes": nodes}
 
 
 def rest_pr_node(gh: GitHub, pull: Dict[str, Any]) -> Dict[str, Any]:
@@ -593,12 +643,14 @@ def rest_pr_node(gh: GitHub, pull: Dict[str, Any]) -> Dict[str, Any]:
     if not suites:
         committed = ((gh.rest(f"repos/{{repo}}/commits/{sha}") or {}).get("commit") or {}).get("committer", {}).get("date")
     review_comments = gh.rest_paginated(f"repos/{{repo}}/pulls/{number}/comments?per_page=100")
+    raw_reviews = gh.rest_paginated(f"repos/{{repo}}/pulls/{number}/reviews?per_page=100")
     summaries = rest_codex_summary(gh, number)
     mergeable = detail.get("mergeable")
     return {
         "number": number,
         "title": pull.get("title", ""),
         "url": pull.get("html_url"),
+        "author": {"login": (pull.get("user") or {}).get("login")},
         "isDraft": bool(pull.get("draft")),
         "isCrossRepository": not local_head(pull["head"], gh.repo),
         "headRefName": pull["head"].get("ref"),
@@ -620,6 +672,7 @@ def rest_pr_node(gh: GitHub, pull: Dict[str, Any]) -> Dict[str, Any]:
             "statusCheckRollup": {"contexts": {"nodes": contexts}},
         }}]},
         "reviewThreads": {"pageInfo": {"hasNextPage": False}, "nodes": rest_review_threads(review_comments)},
+        "latestOpinionatedReviews": rest_opinionated_reviews(raw_reviews),
         "comments": {"totalCount": len(summaries), "nodes": summaries},
         "incomplete": [],
     }
@@ -661,15 +714,25 @@ def fetch_targets_rest(gh: GitHub, numbers: List[int], branches: List[str]) -> D
 # MARK: - Compute
 
 
-def summarize_pr(pr: Dict[str, Any]) -> Dict[str, Any]:
+def summarize_pr(pr: Dict[str, Any], repo: Optional[str] = None) -> Dict[str, Any]:
     files = pr.get("files") or {}
     incomplete = list(pr.get("incomplete") or [])
     if truncated(files):
         incomplete.append("changed files")
+    if "reviews" not in incomplete and _reviews_incomplete(pr):
+        incomplete.append("reviews")
+    author = str((pr.get("author") or {}).get("login") or "")
+    if config.get("disallow_self_approve") and not author:
+        incomplete.append("PR author (required to exclude self-approval)")
+    findings, missing_resolution = review.finding_status(pr)
+    if missing_resolution:
+        incomplete.append("human review threads (REST omits resolution status, check via GraphQL)")
+    trusted = trusted_attesters(repo) if repo else frozenset(login.lower() for login in train.owner_logins())
     return {
         "number": pr["number"],
         "title": pr.get("title", ""),
         "url": pr.get("url"),
+        "author": author,
         "branch": pr.get("headRefName"),
         "head": pr.get("headRefOid"),
         "base": pr.get("baseRefName"),
@@ -686,7 +749,8 @@ def summarize_pr(pr: Dict[str, Any]) -> Dict[str, Any]:
         "filesTruncated": truncated(files),
         "ci": review.ci_state(pr),
         "codex": review.codex_state(pr),
-        "unansweredFindings": review.unanswered_findings(pr),
+        "humanReviews": review.human_reviews(pr, trusted),
+        "unansweredFindings": findings,
         "incomplete": incomplete,
     }
 
@@ -736,10 +800,17 @@ def resolve_claims(
         last_activity = max(activity)
         merged = merged_by_branch.get(branch) if pr is None else None
         merged_pr = merged["number"] if merged and (review.parse_time(merged["mergedAt"]) or now) >= claimed_at else None
+        claim_human = str(payload.get("human") or "").strip().lstrip("@")
+        if not claim_human:
+            author = comment.get("author") or {}
+            login = str(author.get("login") or "")
+            if login and not is_bot_login(login) and str(author.get("type") or "") in ("", "User"):
+                claim_human = login
         claims.append({
             "issue": issue,
             "title": target.get("title", ""),
             "agent": agent,
+            "human": claim_human,
             "branch": branch,
             "files": [n for n in (normalize_path(str(f)) for f in payload.get("files") or []) if n],
             "note": payload.get("note", ""),
@@ -752,7 +823,7 @@ def resolve_claims(
             # The claim's PR merged (`Refs #N`, so the issue stayed open): its work is done (#1110).
             "mergedPr": merged_pr,
             "stale": merged_pr is not None or pr is None and (
-                now - last_activity - outage.paused_time(outage_windows or [], agent, last_activity, now)
+                now - last_activity - outage.paused_time(outage_windows or [], agent, last_activity, now, human=claim_human)
                 > dt.timedelta(hours=STALE_HOURS)),
             "contested": False,
         })
@@ -1092,9 +1163,8 @@ def sidechain_blocks(comment: Dict[str, Any], payload: Dict[str, Any]) -> Option
 
 
 def trusted_attesters(repo: str) -> FrozenSet[str]:
-    """The configured human approver, defaulting to the owner of a personal repo."""
-    login = train.owner_login(repo)
-    return frozenset({login.lower()}) if login else frozenset()
+    """Configured human approvers (`owner_logins` / `owner_login`), defaulting to the repo owner."""
+    return frozenset(login.lower() for login in train.owner_logins(repo))
 
 
 def comment_author(comment: Dict[str, Any]) -> Dict[str, str]:
@@ -1114,17 +1184,18 @@ def trusted_attestation(author: Optional[Dict[str, Any]], repo: str) -> bool:
 
 
 def attach_head_records(prs: List[Dict[str, Any]], comments: List[Dict[str, Any]], repo: str) -> None:
-    """Set each PR's `reviewedHead` and `ownerApprovedHead`: the head its newest
-    review-clean/review-substitute or owner-approve/alex-approve comment names, counting
-    only comments a trusted user posted (trusted_attestation) on the PR the record names,
-    as train_step.train_added does."""
-    latest: Dict[Tuple[int, str], str] = {}
+    """Set each PR's `reviewedHead`, `reviewedBy`, `ownerApprovedHead`, and `ownerApprovedBy`:
+    the head and trusted author its newest review-clean/review-substitute or
+    owner-approve/alex-approve comment names, counting only comments a trusted user posted
+    (trusted_attestation) on the PR the record names, as train_step.train_added does."""
+    latest: Dict[Tuple[int, str], Tuple[Any, str]] = {}
     for comment in comments:  # oldest first
         payload = comment["payload"]
         field = HEAD_RECORDS.get(payload.get("kind"))
         on_its_pr = isinstance(payload.get("pr"), int) and comment.get("on") == payload["pr"]
         if field and on_its_pr and trusted_attestation(comment.get("author"), repo):
-            latest[(payload["pr"], field)] = payload.get("head")
+            author_login = str(((comment.get("author") or {}).get("login")) or "")
+            latest[(payload["pr"], field)] = (payload.get("head"), author_login)
     # For the board; the train re-reads each queued PR's whole history (train_step.train_added),
     # so a block older than this snapshot's comment window still holds there.
     blocked: Dict[int, set] = {}
@@ -1134,7 +1205,12 @@ def attach_head_records(prs: List[Dict[str, Any]], comments: List[Dict[str, Any]
             blocked.setdefault(comment["payload"]["pr"], set()).add(head)
     for pr in prs:
         for field in set(HEAD_RECORDS.values()):
-            pr[field] = latest.get((pr["number"], field))
+            head_val, by_login = latest.get((pr["number"], field), (None, ""))
+            pr[field] = head_val
+            if field == "ownerApprovedHead":
+                pr["ownerApprovedBy"] = by_login or None
+            elif field == "reviewedHead":
+                pr["reviewedBy"] = by_login or None
         pr["alexApprovedHead"] = pr["ownerApprovedHead"]
         pr["sidechainBlockedHeads"] = sorted(blocked.get(pr["number"], ()))
 
@@ -1203,7 +1279,7 @@ def with_aged_head_records(gh: GitHub, prs: List[Dict[str, Any]], comments: List
 def build(gh: GitHub, now: Optional[dt.datetime] = None) -> Dict[str, Any]:
     now = now or now_utc()
     main, pr_nodes = fetch_prs(gh)
-    prs = [summarize_pr(node) for node in pr_nodes]
+    prs = [summarize_pr(node, repo=gh.repo) for node in pr_nodes]
     runs = fetch_runs(gh)
     comments = fetch_coord_comments(gh, now - dt.timedelta(days=CLAIM_WINDOW_DAYS))
     claim_payloads = [c["payload"] for c in latest_claims(comments)]

@@ -120,13 +120,14 @@ TRUSTED_ASSOCIATIONS = ("OWNER", "MEMBER", "COLLABORATOR")
 
 def trusted_logins() -> Tuple[str, ...]:
     """Logins whose comments may request a review whatever their association: the configured
-    owner (`owner_login`), else the repository's owner."""
-    owner = config.get("owner_login")
-    if not owner:
-        try:
-            owner = gh_module.detect_repo().split("/", 1)[0]
-        except Exception:
-            owner = ""
+    owners (`owner_logins` / `owner_login`), else the repository's owner."""
+    logins = train.owner_logins()
+    if logins:
+        return logins
+    try:
+        owner = gh_module.detect_repo().split("/", 1)[0]
+    except Exception:
+        owner = ""
     return (str(owner),) if owner else ()
 
 
@@ -228,12 +229,12 @@ def requests(issue_comments: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Review requests among raw REST issue comments, oldest first. Only comments on pull
     requests, and never a comment a bot wrote (this module's own replies quote the tag)."""
     out = []
-    trusted = trusted_logins()
+    trusted = {login.lower() for login in trusted_logins()}
     for comment in issue_comments:
         login = ((comment.get("user") or {}).get("login") or "")
         if login.endswith("[bot]") or (comment.get("user") or {}).get("type") == "Bot":
             continue
-        if comment.get("author_association") not in TRUSTED_ASSOCIATIONS and login not in trusted:
+        if comment.get("author_association") not in TRUSTED_ASSOCIATIONS and login.lower() not in trusted:
             # A review costs a model run, and a blocking verdict holds the head in the train:
             # only Alex, his agents (they post as him) and collaborators may ask (Codex on #1049).
             continue

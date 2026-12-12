@@ -24,6 +24,12 @@ class IdentityError(RuntimeError):
     """A stable agent address could not be established."""
 
 
+def human_user(env: Optional[Mapping[str, str]] = None) -> str:
+    """Optional GitHub login of the human driving this session (COORD_USER), stripped of `@`."""
+    env = os.environ if env is None else env
+    return str(env.get("COORD_USER") or "").strip().lstrip("@")
+
+
 def detect_harness(env: Mapping[str, str], toplevel: str) -> str:
     if env.get("CLAUDE_CODE_REMOTE") == "true":
         return "claude-cloud"

@@ -85,9 +85,9 @@ def _checkout(value: Any) -> Optional[Dict[str, Any]]:
 
 def _owner_records(comments: Iterable[Dict[str, Any]], repo: str) -> List[Dict[str, Any]]:
     """Conductor controls are owner-authored; a marker's agent field is self-declared."""
-    owner = (train.owner_login(repo) or "").lower()
+    owners = {login.lower() for login in train.owner_logins(repo)}
     return [c for c in comments if (c.get("author") or {}).get("type") == "User"
-            and str((c.get("author") or {}).get("login") or "").lower() == owner]
+            and str((c.get("author") or {}).get("login") or "").lower() in owners]
 
 
 def _records(comments: Iterable[Dict[str, Any]], event: str, repo: str) -> List[Dict[str, Any]]:

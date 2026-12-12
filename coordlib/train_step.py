@@ -372,7 +372,7 @@ class Step:
         _, nodes = snapshot.fetch_prs(self.gh)
         prs = {}
         for node in nodes:
-            pr = snapshot.summarize_pr(node)
+            pr = snapshot.summarize_pr(node, repo=self.gh.repo)
             pr["headPushedAt"] = review.head_pushed_at(node)  # when a review of this head became due
             prs[node["number"]] = pr
         return prs
@@ -417,11 +417,16 @@ class Step:
                 add_heads.append(payload.get("head"))
                 pr["overtakenBy"] = None  # a new queue entry: its own one overtake
             elif payload.get("kind") in snapshot.HEAD_RECORDS:
-                if snapshot.trusted_attestation(snapshot.comment_author(comment), self.gh.repo):
+                author = snapshot.comment_author(comment)
+                if snapshot.trusted_attestation(author, self.gh.repo):
                     field = snapshot.HEAD_RECORDS[payload["kind"]]
                     pr[field] = payload.get("head")
+                    by_login = author.get("login") or None
                     if field == "ownerApprovedHead":
+                        pr["ownerApprovedBy"] = by_login
                         pr["alexApprovedHead"] = payload.get("head")
+                    elif field == "reviewedHead":
+                        pr["reviewedBy"] = by_login
             elif payload.get("event") == "held" and self.own_record(comment, payload):
                 held.add((payload.get("head"), payload.get("hold")))
             elif payload.get("event") == train.OVERTAKEN_EVENT and self.own_record(comment, payload):

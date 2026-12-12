@@ -17,9 +17,13 @@ from copy import deepcopy
 DEFAULTS = {
     "default_branch": None,          # None: ask GitHub
     "owner_login": None,             # None: repo owner
-    "owner_mention": None,           # None: "@" + owner_login
+    "owner_logins": [],              # additional/team human approvers (merged with owner_login)
+    "owner_mention": None,           # None: "@" + owner_login(s)
     "needs_owner_label": "needs-owner",       # label holding PRs for owner approval
     "owner_approved_label": "owner-approved", # label recording owner approval
+    "count_human_review_threads": False,      # count unresolved human-started review threads as findings
+    "accept_github_approvals": False,         # treat trusted GitHub APPROVED reviews at head as clean reviews
+    "disallow_self_approve": False,           # forbid PR authors from approving/review-attesting their own PRs
     "reviewer_bot_login": None,      # None: reviewer disabled
     "reviewer_trigger": None,        # e.g. "@my-bot review"
     "ci_workflow": None,             # e.g. "ci.yml"; None: train disabled
@@ -104,6 +108,9 @@ def _merge(base, over, path, prefix=""):
                 if not isinstance(value, dict):
                     raise ConfigError(f"{path}: {field} must be an object")
                 value = _merge(default, value, path, field + ".")
+            elif type(default) is bool:
+                if type(value) is not bool:
+                    raise ConfigError(f"{path}: {field} must be a boolean")
             elif isinstance(default, list):
                 if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
                     raise ConfigError(f"{path}: {field} must be an array of strings")

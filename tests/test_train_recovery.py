@@ -250,7 +250,9 @@ class RecoveryTests(unittest.TestCase):
         prs = [snapshot.summarize_pr(self.fake.nodes[1])]
         with mock.patch.object(cli, "get_snapshot", return_value={"prs": prs}), \
                 mock.patch.object(cli, "confirmed_add_head", return_value=self.h2), \
+                mock.patch.dict(os.environ, COORD_USER="@alice"), \
                 mock.patch.object(cli, "post_comment") as post, mock.patch.object(cli.cache, "invalidate_snapshot"):
             self.assertEqual(cli.cmd_train_add(args, self.fake), 0)
             payload = post.call_args.args[3]
             self.assertEqual((payload["head"], payload["repair"]), (self.h2, True))
+            self.assertEqual(payload["human"], "alice")

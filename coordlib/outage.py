@@ -66,9 +66,15 @@ def prefixes(harness: str) -> Tuple[str, ...]:
     return HARNESS_PREFIXES.get(harness, (f"{harness}@",))
 
 
-def affects(harness: str, agent: str) -> bool:
-    """Is `agent` (an id, or an address such as `conductor@*`) one of `harness`'s agents?"""
-    return any(agent.startswith(prefix) for prefix in prefixes(harness))
+def affects(harness: str, agent: str, *, window_for: str = "", agent_human: str = "") -> bool:
+    """Is `agent` (an id, or an address such as `conductor@*`) one of `harness`'s agents?
+    When `window_for` is non-empty (a user-scoped outage), only agents attributed to that
+    human login match."""
+    if not any(agent.startswith(prefix) for prefix in prefixes(harness)):
+        return False
+    if window_for:
+        return bool(agent_human and agent_human.lower() == window_for.lower())
+    return True
 
 
 # MARK: - The weekly reset
@@ -255,28 +261,38 @@ def parse_limit(text: str, now: dt.datetime) -> Optional[Dict[str, Any]]:
 # MARK: - Records
 
 
+def scope_login(value: Any) -> str:
+    """Return the human login or an empty string for an invalid personal scope."""
+    login = _text(value).strip().removeprefix("@")
+    return login if login and "@" not in login and not any(c.isspace() for c in login) else ""
+
+
 def windows(comments: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Every outage as a window, oldest first: {harness, start, end, until, reason, agent, url}.
+    """Every outage as a window, oldest first: {harness, for, start, end, until, reason, agent, url}.
 
     `comments` are coord comments ({"id", "createdAt", "url", "payload"}) in any order. A
-    `start` while one is open for the harness moves its `until` (the reset moved); an
+    `start` while one is open for `(harness, for)` moves its `until` (the reset moved); an
     `end` closes it at the time it was posted, or at its `until` if that came first, and
     marks the latest window `closed` either way.
     """
     out: List[Dict[str, Any]] = []
-    open_by_harness: Dict[str, Dict[str, Any]] = {}
-    last_by_harness: Dict[str, Dict[str, Any]] = {}
+    open_by_key: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    last_by_key: Dict[Tuple[str, str], Dict[str, Any]] = {}
     for comment in sorted(comments, key=lambda c: c.get("id") or 0):
         payload = comment.get("payload") or {}
         if payload.get("kind") != "outage":
             continue
         harness = str(payload.get("harness") or "")
+        for_user = scope_login(payload.get("for"))
+        if "for" in payload and not for_user:
+            continue  # A malformed personal record must not start or end a shared outage.
         posted = _time(comment.get("createdAt"))
         if not harness or posted is None:
             continue
-        current = open_by_harness.get(harness)
+        key = (harness, for_user.lower())
+        current = open_by_key.get(key)
         if current is not None and current["until"] <= posted:
-            open_by_harness.pop(harness)  # it had already run out
+            open_by_key.pop(key)  # it had already run out
             current = None
         if payload.get("event") == "start":
             until = _time(payload.get("until"))
@@ -285,19 +301,19 @@ def windows(comments: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
             if current is not None:
                 current.update(until=until, end=until, reason=_text(payload.get("reason")) or current["reason"])
                 continue
-            window = {"harness": harness, "start": posted, "until": until, "end": until,
+            window = {"harness": harness, "for": for_user, "start": posted, "until": until, "end": until,
                       "reason": _text(payload.get("reason")), "agent": _text(payload.get("agent")),
                       "url": comment.get("url") or "", "closed": False}
             out.append(window)
-            open_by_harness[harness] = window
-            last_by_harness[harness] = window
-        elif payload.get("event") == "end" and harness in last_by_harness:
+            open_by_key[key] = window
+            last_by_key[key] = window
+        elif payload.get("event") == "end" and key in last_by_key:
             # `closed`: someone confirmed the harness is back, even after `until` had passed.
-            last = last_by_harness[harness]
+            last = last_by_key[key]
             last["closed"] = True
             if current is not None:
                 current["end"] = min(current["until"], posted)
-                open_by_harness.pop(harness)
+                open_by_key.pop(key)
     return out
 
 
@@ -305,15 +321,19 @@ def active(all_windows: Iterable[Dict[str, Any]], now: dt.datetime) -> List[Dict
     return [w for w in all_windows if w["start"] <= now < w["end"]]
 
 
-def down(all_windows: Iterable[Dict[str, Any]], agent: str, now: dt.datetime) -> Optional[Dict[str, Any]]:
+def down(all_windows: Iterable[Dict[str, Any]], agent: str, now: dt.datetime,
+         *, human: str = "") -> Optional[Dict[str, Any]]:
     """The active outage that covers `agent` (an id or an address), if any."""
-    return next((w for w in active(all_windows, now) if affects(w["harness"], agent)), None)
+    return next((w for w in active(all_windows, now)
+                 if affects(w["harness"], agent, window_for=str(w.get("for") or ""), agent_human=human)), None)
 
 
-def paused_time(all_windows: Iterable[Dict[str, Any]], agent: str, since: dt.datetime, now: dt.datetime) -> dt.timedelta:
+def paused_time(all_windows: Iterable[Dict[str, Any]], agent: str, since: dt.datetime, now: dt.datetime,
+                *, human: str = "") -> dt.timedelta:
     """How much of [since, now] `agent`'s harness spent down (overlapping windows counted once)."""
     spans = sorted((max(w["start"], since), min(w["end"], now)) for w in all_windows
-                   if affects(w["harness"], agent) and w["end"] > since and w["start"] < now)
+                   if affects(w["harness"], agent, window_for=str(w.get("for") or ""), agent_human=human)
+                   and w["end"] > since and w["start"] < now)
     total = dt.timedelta(0)
     cursor = since
     for start, end in spans:
