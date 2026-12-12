@@ -244,6 +244,9 @@ class P3_7_StateShapeAndDryRun(ReviewCase):
         handoff_id, _ = self.hand_off()
         for bad in (5, {"attempts": "2"}, {"attempts": 1, "nextAttempt": "soon"}, {"lastResult": "x"}):
             with self.subTest(bad=bad):
+                # Each case starts without the previous subtest's successful delivery.
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(cache.wake_state_path(self.gh.repo))
                 os.makedirs(self.state_dir, exist_ok=True)
                 with open(relay.state_path(self.state_dir), "w") as handle:
                     json.dump({"version": 1, "handoffs": {str(handoff_id): bad}}, handle)

@@ -37,9 +37,11 @@ def detect_harness(env: Mapping[str, str], toplevel: str) -> str:
         return "claude"
     # Codex worktrees live under ~/.codex/worktrees. CODEX_COMPANION_* belongs
     # to the Codex plugin running INSIDE Claude Code, so it does not count.
-    if "/.codex/" in toplevel.replace("\\", "/") or any(
-        key.startswith("CODEX_") and not key.startswith("CODEX_COMPANION_") for key in env
-    ):
+    if any(key.startswith("CODEX_") and not key.startswith("CODEX_COMPANION_") for key in env):
+        return "codex"
+    if env.get("ANTIGRAVITY_AGENT") or env.get("ANTIGRAVITY_CONVERSATION_ID"):
+        return "agy"
+    if "/.codex/" in toplevel.replace("\\", "/"):
         return "codex"
     if env.get("GITHUB_ACTIONS") == "true":
         return "actions"
@@ -136,6 +138,8 @@ def agent_id(env: Optional[Mapping[str, str]] = None, cwd: Optional[str] = None)
         session = env.get("CODEX_THREAD_ID")
     elif not session and harness in ("claude", "claude-cloud"):
         session = env.get("CLAUDE_CODE_REMOTE_SESSION_ID") or env.get("CLAUDE_CODE_SESSION_ID")
+    elif not session and harness == "agy":
+        session = env.get("ANTIGRAVITY_CONVERSATION_ID")
     if not session and harness == "claude-cloud":
         # Cloud containers can share BOTH hostname and checkout path. Keep a
         # container id only for the known cloud environment without a session id.

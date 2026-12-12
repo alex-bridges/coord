@@ -1,0 +1,25 @@
+{
+  "coord-wake": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "coord hook session-start --harness agy",
+        "timeout": 10
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "coord hook stop --harness agy --check-github",
+        "timeout": 10
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "coord hook user-prompt --harness agy",
+        "timeout": 5
+      }
+    ]
+  }
+}

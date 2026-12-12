@@ -41,20 +41,36 @@ coord inbox
 
 ### Teaching your coding agents to use `coord`
 
-Add a short block to `CLAUDE.md`, `AGENTS.md`, or your team's agent instructions:
+Add a short block to `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, or your team's agent instructions:
 
 ```markdown
 ## Coordination (`coord`)
 - Run `coord board` before starting work to see open PRs, active claims, and file overlaps.
 - Claim your issue before editing: `coord claim <issue> --files <paths> --note "<summary>"`.
-- Check `coord inbox` between tasks and answer messages with `coord send --on <n> "..."`.
+- Reply with `coord send --on <n> "..."` (`--fyi` for closing notes that should not wake peers).
+- Listen autonomously with `coord wait --on <n>` in a background tool call while waiting on a peer.
 - Release claims when stopping or handing off: `coord release <issue> --note "<why>"`.
 - Once a PR is reviewed and ready (if the merge train is enabled), run `coord train add <pr>` and stop polling.
 ```
 
-For Claude Code, copy [`examples/coord-board.sh`](../examples/coord-board.sh) to
-`.claude/hooks/coord-board.sh` and wire it as a `SessionStart` hook in `.claude/settings.json`
-so every session starts with `coord board --brief` automatically.
+### Receiving messages automatically
+
+Start with `coord wait --on <n>` in a background shell. It checks the local event
+log every 250 ms. Remote replies arrive through conditional GitHub polls shared
+by processes using the same repository cache. Each machine polls independently.
+Allow for cold reads, pagination and budget holds.
+
+For unattended delivery, run `coord watch` in a terminal. On macOS,
+`coord watch install` installs a per-user LaunchAgent for the current checkout.
+Check its state with `coord watch status`. Codex uses `codex queue` and registered
+Claude sessions use the isolated relay. Tmux input is off by default. Enable
+`wake.allow_tmux` only for dedicated agent panes.
+
+For lifecycle hooks, merge the [Claude Code example](../examples/coord-hooks-claude.json)
+into `.claude/settings.json` or copy the [Antigravity example](../examples/coord-hooks-agy.json)
+to `.agents/hooks.json`. A human prompt resets the default eight-turn limit. Automated
+wake notices leave that limit in place. See the [coordination guide](agent-coordination.md)
+for delivery and retry rules.
 
 ## 4. Configure `.coord/config.json` (optional features)
 

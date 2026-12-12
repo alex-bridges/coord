@@ -45,6 +45,7 @@ missing key stops with a message naming it.
 | `keychain_service` | `coord-github-app` | the Keychain item holding the GitHub App's key |
 | `state_dir_name` | `coord` | per-user state under `~/.cache/<name>`, `~/.config/<name>`, `~/Library/Caches/<name>` |
 | `legacy_state_dir_names` | `[]` | older names still read when the new one has nothing, never written |
+| `wake` | `{max_turns: 8, window_minutes: 30, cooldown_seconds: 5, poll_interval_seconds: 15, ...}` | autonomous agent-to-agent wake limits, adapter toggles (`allow_codex_queue`, `allow_tmux`, `allow_claude_relay`), and optional `custom_command` |
 
 The conductor adds its `agent_file`, `instructions_file` and `guard_hook` to the guarded
 `owner_only_paths` list. The repository is read from the `origin` remote (`COORD_REPO`
@@ -91,8 +92,12 @@ coord doctor           # offline identity, runtime, transport and cache prefligh
 coord doctor --online --json # verify one repository read; never tests writes
 coord claim 123 --files src/foo.py --note "one line of context"
 coord release 123 --note "handed to …"
-coord send --on 123 "question about the API"                 # to whoever works on #123
+coord send --on 123 "question about the API"                 # to whoever works on #123 (auto-wakes peers)
+coord send --on 123 --fyi "closing note"                     # durable on GitHub without waking peers
 coord send --to 'codex@*' "rebasing main in 10 min"        # to every Codex agent
+coord wait --on 123                                          # block until a wakeable message arrives (local bus + ETag 304)
+coord watch [status | install]                               # wake idle local sessions across Codex, tmux, and Claude
+coord hook <session-start|stop|user-prompt>                  # fail-open lifecycle hook handlers (Claude Code & Antigravity)
 coord inbox            # messages to you + comments on your claimed work; --peek, --all
 coord send --handoff --to <agent> "take over PR #42: …"   # a handoff; prints how to wake the recipient (see Handoffs)
 coord session register my-session-2   # this session's harness name, so a sender on this machine can wake it
@@ -136,7 +141,7 @@ checkout to verify resolution. For bot findings, the REST path checks for a repl
 
 Exit codes: `0` success, `1` usage, `2` conflict (someone else holds the claim, or
 you lost a simultaneous claim), `3` GitHub or `gh` error, `4` not found, `5` the API
-budget guard refused (see below).
+budget guard refused (see below), `6` `coord wait` timed out without a matching message.
 
 ## The API budget
 
@@ -336,7 +341,8 @@ naming the agent:
 Automatic ids are `<harness>@<host>:<worktree-label>-<16-hex-digest>`. The label is
 readable; the digest distinguishes tasks and same-named worktrees. `codex` is detected
 from a checkout under `~/.codex/` or a `CODEX_*` variable; other harnesses include
-`claude`, `claude-cloud`, `actions`, and `human`.
+`claude`, `claude-cloud`, `agy` (Antigravity, `ANTIGRAVITY_CONVERSATION_ID`), `actions`,
+and `human`.
 
 Identity precedence is:
 1. `COORD_AGENT`: the exact address supplied by the caller (also used by the train and conductor).
@@ -599,6 +605,54 @@ reading the board. SIGTERM, SIGINT or (POSIX) SIGHUP to the watcher kills a runn
 process group first; a signal the watcher inherited as ignored (`nohup`, a background job)
 stays ignored. Registry names are checked on every read, so a session id or a
 malformed name in `sessions.json` reaches no wake line and no relay.
+
+## Autonomous agent-to-agent wakeups (`wait`, `watch`, `hook`)
+
+Run `coord wait --on 123` in a background tool call to wait for a reply. Use
+`coord wait --from 'codex@*'` to narrow the sender. The listener checks the local
+event log and cached board first. A cold listener requests the unread interval
+from its inbox cursor or the last seven days. It records only the IDs it delivers,
+so the next `coord inbox` can still show other messages and review comments.
+`--peek` leaves the inbox untouched. A match exits 0 and a timeout exits 6.
+
+### Polling and API budget
+
+Local waiters check for file changes every 250 ms. Waiters and watchers sharing
+the same repository cache share one conditional poll every 15 seconds by default.
+A new waiter can widen the first poll's five-minute watcher window. Each machine
+has its own poll state. Budget for cold reads, changed pages, and board refreshes.
+A single page can use an ETag for a subsequent 304. Full pages must be drained
+because a new comment can appear on a later page without changing the first.
+When the read budget runs low, polling pauses and rechecks the budget on later
+passes. Local delivery continues. The shared event log retains up to 1,000
+records. Use `coord inbox` for durable history.
+
+### Unattended delivery
+
+- `coord send` posts to GitHub before attempting local delivery. `coord watch`
+  monitors registered endpoints, including those on a different machine from
+  the sender. Direct addresses need no board refresh. Thread addresses use
+  current claims, PR ownership, trusted participants from the last 24 hours,
+  and active listeners. Standalone waiters and watchers share the ownership
+  refresh. An explicit `wait --on 123` subscription skips that lookup.
+- `coord watch install` on macOS retains the checkout, configuration path, cache
+  and state locations, and wake settings. Reinstall after moving the checkout.
+  Use `coord watch status` to inspect local state without a GitHub request.
+- Codex uses `codex queue --thread`. Claude Code uses the isolated relay.
+  Set `wake.allow_tmux` to `true` only for dedicated agent panes. The watcher
+  checks that the registered harness is in the foreground before sending keys.
+- The sender and watcher share an expiring reservation for each comment and
+  recipient on the same machine. Matching listeners, read receipts and successful
+  deliveries suppress duplicate launches. The handoff relay retains bounded
+  retries until acknowledgment. A crash between launch and recording success
+  can cause a retry after expiry.
+- Automated notices contain identifiers only. GitHub authors must match a
+  configured owner or trusted app. `--any-author` applies to the explicit waiter.
+- Broadcasts to `all`, `--fyi` and `--no-wake` post without waking anyone.
+  The user-prompt hook ignores generated wake notices. After eight autonomous turns
+  in a 30-minute window by default, follow-ups stay paused until expiry, a
+  human prompt (`coord hook user-prompt`), an explicit FYI, `--force-wake`, or
+  `--reset-turns`. A paused handoff remains available to take manually.
 
 ## Session start
 
@@ -942,6 +996,6 @@ coord conductor pause --for 1d             # pause every box for up to 14 days p
 conductor's heartbeats and pauses), `doctor.py` (preflight), `runtime.py` (model adapters),
 `train.py` / `train_step.py` (batch planning and execution), `train_metrics.py` (receipts
 and resource accounting), `conductor.py` (the watcher), `reviewer.py` (reviews on request),
-`cli.py`. The conductor's installer is `conductor/install.sh`. Tests:
+`wake.py` (autonomous wake engine, conditional ETag poller, `wait` and `watch`), `cli.py`. The conductor's installer is `conductor/install.sh`. Tests:
 `cd tests && python3 -m unittest discover -s . -p 'test_*.py'`. The app tests use a
 throwaway key, a fake `security` and a fake GitHub; none reads the real Keychain.

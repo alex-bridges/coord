@@ -217,12 +217,16 @@ def api_open(request: urllib.request.Request, timeout: float = CALL_TIMEOUT_SECO
     return _API_OPENER.open(request, timeout=timeout)
 
 
-def api_request(method: str, url: str, credential: str, data: Optional[bytes] = None) -> urllib.request.Request:
+def api_request(method: str, url: str, credential: str, data: Optional[bytes] = None,
+                extra_headers: Optional[Dict[str, str]] = None) -> urllib.request.Request:
     """A request with its credential as an UNREDIRECTED Authorization header, so no
     redirect handler copies it anywhere. Send it with `api_open`."""
     request = urllib.request.Request(url, data=data, method=method)
     request.add_unredirected_header("Authorization", f"Bearer {credential}")
     _api_headers(request, data)
+    for key, value in (extra_headers or {}).items():
+        if key.lower() != "authorization":
+            request.add_header(key, value)
     return request
 
 
@@ -272,6 +276,41 @@ def http_error_detail(error: urllib.error.HTTPError) -> str:
     finally:
         with contextlib.suppress(Exception):
             error.close()
+
+
+_NOT_MODIFIED = object()
+
+
+def _parse_http_response(raw: str) -> Tuple[Optional[int], Dict[str, str], str]:
+    """Split `gh api -i` output into (status_code, lowercased_headers, body)."""
+    text = raw or ""
+    status: Optional[int] = None
+    headers: Dict[str, str] = {}
+    body = text
+    for _ in range(4):
+        sep_idx = -1
+        sep_len = 0
+        for sep in ("\r\n\r\n", "\n\n"):
+            idx = body.find(sep)
+            if idx != -1 and (sep_idx == -1 or idx < sep_idx):
+                sep_idx = idx
+                sep_len = len(sep)
+        if sep_idx == -1:
+            header_block, body = body, ""
+        else:
+            header_block, body = body[:sep_idx], body[sep_idx + sep_len:]
+        lines = header_block.replace("\r\n", "\n").split("\n")
+        status = None
+        if lines:
+            match = re.match(r"^HTTP/\S+\s+(\d{3})\b", lines[0].strip())
+            if match:
+                status = int(match.group(1))
+        headers = budget.parse_header_block(header_block)
+        if status in (301, 302, 303, 307, 308) and body.lstrip().startswith("HTTP/"):
+            body = body.lstrip()
+            continue
+        break
+    return status, headers, body
 
 
 class GitHub:
@@ -350,7 +389,8 @@ class GitHub:
     # MARK: - HTTPS
 
     def _http(self, method: str, url: str, body: Optional[Dict[str, Any]] = None,
-              kind: Optional[str] = None) -> Tuple[Any, Dict[str, str]]:
+              kind: Optional[str] = None, extra_headers: Optional[Dict[str, str]] = None,
+              allow_not_modified: bool = False) -> Tuple[Any, Dict[str, str]]:
         """One HTTPS call. In app mode the token is the app's `kind` (`token_kind`: `read`
         for a GET or a GraphQL query, `ops` for every other write), obtained BEFORE anything
         else: a failure raises AppAuthError and no request is sent, with any token."""
@@ -368,12 +408,13 @@ class GitHub:
             bearer, principal = self.token(), budget.USER
         self.calls += 1
         data = json.dumps(body).encode() if body is not None else None
-        request = api_request(method, url, bearer, data)
+        request = api_request(method, url, bearer, data, extra_headers=extra_headers)
         resource = "graphql" if url.rstrip("/").endswith("/graphql") else "core"
         retries = RETRY_DELAYS_SECONDS if kind == "read" else ()
         for attempt in range(len(retries) + 1):
             try:
-                return self._http_once(request, method, url, kind, bearer, principal, resource)
+                return self._http_once(request, method, url, kind, bearer, principal, resource,
+                                       allow_not_modified=allow_not_modified)
             except GitHubError as error:
                 transient = getattr(error, "transient", False)
                 if not transient or attempt == len(retries):
@@ -383,7 +424,8 @@ class GitHub:
         raise AssertionError("unreachable")  # pragma: no cover
 
     def _http_once(self, request: urllib.request.Request, method: str, url: str, kind: str,
-                   bearer: str, principal: str, resource: str) -> Tuple[Any, Dict[str, str]]:
+                   bearer: str, principal: str, resource: str,
+                   allow_not_modified: bool = False) -> Tuple[Any, Dict[str, str]]:
         """One attempt of `_http`'s call. A GitHubError it raises carries `transient`: True
         when the same read may well succeed a few seconds later."""
         try:
@@ -396,6 +438,10 @@ class GitHub:
             # reading that matters most.
             error_headers = {k.lower(): v for k, v in error.headers.items()} if error.headers else {}
             budget.record(self.repo, error_headers, resource, principal)
+            if allow_not_modified and error.code == 304:
+                with contextlib.suppress(Exception):
+                    error.close()
+                return _NOT_MODIFIED, error_headers
             # Whole, or nearly: a proxy's 403 can carry the list of routes to use instead.
             detail = http_error_detail(error)
             if error.code == 401 and self.app is not None:
@@ -422,6 +468,42 @@ class GitHub:
         return _response_json(raw), headers
 
     # MARK: - API
+
+    def rest_conditional(self, path: str, etag: Optional[str] = None) -> Tuple[Optional[Any], Optional[str], bool, Dict[str, str]]:
+        """Conditional GET with If-None-Match. Returns (data, new_etag, not_modified, headers).
+
+        304 Not Modified costs zero GitHub API rate-limit quota on GitHub's REST API.
+        On the gh CLI transport, `gh api -i` exits with code 1 on HTTP 304, so we inspect
+        the HTTP status line and headers directly rather than treating returncode 1 as failure.
+        """
+        path = path.replace("{repo}", self.repo)
+        if self.transport() == "http":
+            extra = {"If-None-Match": etag} if etag else None
+            data, headers = self._http("GET", path, kind="read", extra_headers=extra, allow_not_modified=True)
+            if data is _NOT_MODIFIED:
+                return None, headers.get("etag") or etag, True, headers
+            return data, headers.get("etag"), False, headers
+        args = ["gh", "api", "-i"]
+        if etag:
+            args += ["-H", f"If-None-Match: {etag}"]
+        args.append(path)
+        self.calls += 1
+        result = (self._runner or _default_runner)(args, None)
+        status, headers, body = _parse_http_response(result.stdout or "")
+        if headers:
+            budget.record(self.repo, headers, "core", budget.USER)
+        if status == 304:
+            return None, headers.get("etag") or etag, True, headers
+        if (status == 200 or status is None) and result.returncode == 0:
+            return _response_json(body), headers.get("etag"), False, headers
+        combined = (result.stderr or body or result.stdout or "").strip()
+        if status == 404 or "HTTP 404" in combined:
+            raise NotFound(combined or f"HTTP 404 GET {path}")
+        failure = GitHubError(combined or f"gh api exited {result.returncode}")
+        failure.status = status
+        failure.resource = "core"
+        failure.transient = status in TRANSIENT_STATUSES  # type: ignore[attr-defined]
+        raise failure
 
     def rest(self, path: str, method: str = "GET", body: Optional[Dict[str, Any]] = None) -> Any:
         """One REST call. `path` may contain {repo}."""

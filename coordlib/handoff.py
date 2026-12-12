@@ -110,6 +110,8 @@ def handoffs(snap: Dict[str, Any], now: dt.datetime) -> List[Dict[str, Any]]:
             "to": marker.recipients(message["payload"]),
             "on": message.get("on"),
             "addressedOn": message["payload"].get("on"),
+            "wake": message["payload"].get("wake", True),
+            "turn": message["payload"].get("turn"),
             "at": message.get("createdAt"),
             "ageSeconds": int((now - created).total_seconds()) if created else None,
             "url": message.get("url"),
