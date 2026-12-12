@@ -257,6 +257,23 @@ class HumanReviewAndSelfApproveTests(unittest.TestCase):
 
 
 class PerUserOutageAndBoardFilterTests(unittest.TestCase):
+    def test_bad_personal_scope_cannot_start_or_end_a_shared_outage(self):
+        parser = cli.parser()
+        gh = mock.Mock()
+        for user in ("", " ", "@", "@@", "@ alice"):
+            for command in ("start", "end"):
+                with self.subTest(user=user, command=command):
+                    args = parser.parse_args(["outage", command, "claude", "--for", user])
+                    with self.assertRaisesRegex(cli.UsageError, "--for"):
+                        args.func(args, gh)
+        self.assertFalse(gh.mock_calls)
+        start = {"kind": "outage", "event": "start", "harness": "claude", "until": snapshot.iso(at(60))}
+        blank = {"id": 1, "createdAt": snapshot.iso(at(0)), "payload": dict(start, **{"for": "@"})}
+        self.assertFalse(outage.windows([blank]))
+        shared = dict(blank, payload=start)
+        end = {"id": 2, "createdAt": snapshot.iso(at(1)), "payload": dict(start, event="end", **{"for": " "})}
+        self.assertFalse(outage.windows([shared, end])[0]["closed"])
+
     def test_per_user_outage_isolates_claims_and_conductor(self):
         comments = [
             {"id": 1, "createdAt": snapshot.iso(at(0)), "url": "u/1",

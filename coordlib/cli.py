@@ -1570,8 +1570,18 @@ def cmd_train_step(args: argparse.Namespace, gh: GitHub) -> int:
     return EXIT_OK
 
 
+def _outage_user(args: argparse.Namespace) -> str:
+    if getattr(args, "for_user", None) is None:
+        return ""
+    login = outage.scope_login(args.for_user)
+    if not login:
+        raise UsageError("--for requires a user login. Omit --for for a shared outage.")
+    return login
+
+
 def cmd_outage_start(args: argparse.Namespace, gh: GitHub) -> int:
     from . import conductor
+    for_user = _outage_user(args)
     now = snapshot.now_utc()
     until = args.until or outage.next_weekly_reset(now)
     if until <= now:
@@ -1579,7 +1589,6 @@ def cmd_outage_start(args: argparse.Namespace, gh: GitHub) -> int:
     if until > now + dt.timedelta(days=8):
         raise UsageError(f"--until {args.until} is more than 8 days out; no usage limit lasts past a weekly reset")
     me = identity.agent_id()
-    for_user = str(getattr(args, "for_user", None) or "").strip().lstrip("@")
     issue = conductor.conductor_issue(gh)
     scope = f" for @{for_user}" if for_user else ""
     posted = conductor.post_record(gh, issue, (
@@ -1595,8 +1604,8 @@ def cmd_outage_start(args: argparse.Namespace, gh: GitHub) -> int:
 
 def cmd_outage_end(args: argparse.Namespace, gh: GitHub) -> int:
     from . import conductor
+    for_user = _outage_user(args)
     me = identity.agent_id()
-    for_user = str(getattr(args, "for_user", None) or "").strip().lstrip("@")
     issue = conductor.conductor_issue(gh)
     scope = f" for @{for_user}" if for_user else ""
     posted = conductor.post_record(gh, issue, f"**{args.harness} agents{scope} are back** (declared by `{me}`)."

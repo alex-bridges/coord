@@ -261,6 +261,12 @@ def parse_limit(text: str, now: dt.datetime) -> Optional[Dict[str, Any]]:
 # MARK: - Records
 
 
+def scope_login(value: Any) -> str:
+    """Return the human login or an empty string for an invalid personal scope."""
+    login = _text(value).strip().removeprefix("@")
+    return login if login and "@" not in login and not any(c.isspace() for c in login) else ""
+
+
 def windows(comments: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Every outage as a window, oldest first: {harness, for, start, end, until, reason, agent, url}.
 
@@ -277,7 +283,9 @@ def windows(comments: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
         if payload.get("kind") != "outage":
             continue
         harness = str(payload.get("harness") or "")
-        for_user = _text(payload.get("for")).strip().lstrip("@")
+        for_user = scope_login(payload.get("for"))
+        if "for" in payload and not for_user:
+            continue  # A malformed personal record must not start or end a shared outage.
         posted = _time(comment.get("createdAt"))
         if not harness or posted is None:
             continue
