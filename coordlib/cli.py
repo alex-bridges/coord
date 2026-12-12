@@ -973,12 +973,12 @@ def cmd_handoff_take(args: argparse.Namespace, gh: GitHub) -> int:
             cache.replace_acked(gh.repo, args.id, earlier[0])
             return handoff_duplicate(args, earlier[0].get("by"), earlier[0].get("at"), earlier[0].get("url"),
                                      "GitHub: an earlier ack than this machine's record")
-        return handoff_work(args, comment, sender, number, local, "already yours (this machine's record)")
+        return handoff_work(args, gh.repo, comment, sender, number, local, "already yours (this machine's record)")
     taken = handoff_acks(gh, number, args.id, created)
     if taken:
         cache.remember_acked(gh.repo, args.id, taken[0])
         if taken[0].get("by") == me:
-            return handoff_work(args, comment, sender, number, taken[0], "already yours (your ack is the first)")
+            return handoff_work(args, gh.repo, comment, sender, number, taken[0], "already yours (your ack is the first)")
         return handoff_duplicate(args, taken[0]["by"], taken[0]["at"], taken[0]["url"], "GitHub")
     ack = {"kind": "msg", "v": 1, "agent": me, "to": [sender], "ack": args.id}
     if "on" in payload:
@@ -991,12 +991,6 @@ def cmd_handoff_take(args: argparse.Namespace, gh: GitHub) -> int:
     record = {"id": posted.get("id"), "by": me, "at": posted.get("created_at") or snapshot.iso(snapshot.now_utc()),
               "url": posted.get("html_url")}
     cache.replace_acked(gh.repo, args.id, record)  # before the re-read: a failure after this keeps it ours
-    # A taker can arrive by ID on a machine without a watcher or cached board.
-    # Keep the original turn locally so the reply observes the sender's cap.
-    if payload.get("turn") is not None:
-        received = wake.event_from_comment(comment, gh.repo)
-        if received:
-            cache.append_event(gh.repo, received)
     # Read again: another taker may have posted between our check and our ack. Only an
     # ack with a smaller id than ours, by someone else, took the handoff first.
     try:
@@ -1005,7 +999,7 @@ def cmd_handoff_take(args: argparse.Namespace, gh: GitHub) -> int:
         print(f"coord: could not read the acks again ({redact(str(error))[:160]}): the handoff is yours but "
               f"UNCONFIRMED. Run `coord handoff take {args.id}` again before starting; it checks GitHub for an "
               "earlier ack", file=sys.stderr)
-        return handoff_work(args, comment, sender, number, record, "unconfirmed")
+        return handoff_work(args, gh.repo, comment, sender, number, record, "unconfirmed")
     mine = record.get("id") if isinstance(record.get("id"), int) else None
     earlier = [a for a in after if isinstance(a.get("id"), int) and mine is not None and a["id"] < mine
                and a.get("by") != me]
@@ -1013,12 +1007,17 @@ def cmd_handoff_take(args: argparse.Namespace, gh: GitHub) -> int:
         first = earlier[0]
         cache.replace_acked(gh.repo, args.id, first)
         return handoff_duplicate(args, first.get("by"), first.get("at"), first.get("url"), "GitHub, after our ack")
-    return handoff_work(args, comment, sender, number, record, "taken")
+    return handoff_work(args, gh.repo, comment, sender, number, record, "taken")
 
 
-def handoff_work(args: argparse.Namespace, comment: Dict[str, Any], sender: Any, number: Optional[int],
+def handoff_work(args: argparse.Namespace, repo: str, comment: Dict[str, Any], sender: Any, number: Optional[int],
                  record: Dict[str, Any], how: str) -> int:
-    """Print the work of a handoff that is ours: newly taken, or taken by us earlier."""
+    """Print a newly taken or previously acquired handoff and retain its conversation turn."""
+    # A returning agent can arrive by ID with an empty cache after another
+    # machine posted its ack. Only seed history when this taker owns the work.
+    received = wake.event_from_comment(comment, repo)
+    if received and received.get("turn") is not None:
+        cache.append_event(repo, received)
     body = marker.strip(comment.get("body") or "")
     if body.startswith("**Handoff from** `") and "\n" in body:
         body = body.split("\n", 1)[1].strip()
@@ -1292,9 +1291,9 @@ def inbox_read(args: argparse.Namespace, gh: GitHub, me: str) -> int:
             if item.get("handoff"):
                 print(f"  a handoff: take it with `coord handoff take {item['id']}` (it says so if it was already taken)")
         print_open_handoffs(pending, {item["id"] for item in items if item.get("handoff")})
-    cache.remember_mailboxes(gh.repo, sorted(mailbox_numbers(
-        [{"on": _number_from_url(c.get("issue_url", "")), "payload": marker.decode(c.get("body")),
-          "author": snapshot.comment_author(c)} for c in issue_comments], gh.repo)))
+    messages = [msg for msg in map(snapshot.coord_comment, issue_comments)
+                if msg is not None and msg["payload"].get("kind") == "msg"]
+    cache.remember_mailboxes(gh.repo, sorted(mailbox_numbers(messages, gh.repo)))
     if not args.peek and not args.all and not args.since:
         window = started - CURSOR_OVERLAP
         # Keep delivered IDs only while their comments fall in the new overlap.
@@ -1306,6 +1305,19 @@ def inbox_read(args: argparse.Namespace, gh: GitHub, me: str) -> int:
                 for c in comments if inbox_id(c["id"], kind) in delivered
                 and (review.parse_time(c.get("created_at")) or started) >= window]
         cache.store_cursor(gh.repo, me, snapshot.iso(started), keep)
+        # The inbox can be newer than the board on a machine without a watcher.
+        # Publish only delivered messages, after the read receipt so the watcher
+        # cannot wake this agent again. Review IDs are negative in delivered.
+        # A first inbox read covers days. Keep expired turns out of the bounded log.
+        cutoff = started - dt.timedelta(minutes=wake.settings()["windowMinutes"])
+        history = []
+        for msg in messages:
+            if msg["id"] not in delivered or (review.parse_time(msg["createdAt"]) or started) < cutoff:
+                continue
+            event = wake._message_event(msg, gh.repo, "inbox")
+            if event and event["trusted"]:
+                history.append(event)
+        cache.append_events(gh.repo, history)
     return EXIT_OK
 
 
@@ -2207,9 +2219,12 @@ def cmd_hook_stop(args: argparse.Namespace, gh: GitHub) -> int:
             return EXIT_OK
 
         snap = cache.load_snapshot(gh.repo, float("inf"))
-        if getattr(args, "check_github", False):
+        check_github = getattr(args, "check_github", False)
+        if check_github:
             cfg = wake.settings(os.environ)
             wake.poll_github_comments(gh, gh.repo, interval=cfg["pollIntervalSeconds"], snap=snap)
+            # The poll can invalidate a snapshot from before the latest claim.
+            snap = cache.load_snapshot(gh.repo, float("inf")) or snap
 
         now_dt = snapshot.now_utc()
         stored_cursor = cache.load_cursor(gh.repo, me)
@@ -2225,11 +2240,13 @@ def cmd_hook_stop(args: argparse.Namespace, gh: GitHub) -> int:
         max_turns = wake.settings(os.environ)["maxTurns"]
         unread = wake._matching_unread_events(
             gh.repo, me, branch, snap,
-            since_dt=since_dt, seen_ids=seen_ids,
+            since_dt=since_dt, seen_ids=seen_ids | already_delivered,
+            refresh=(lambda ids: wake._routing_board(gh, ids, time.time(), wake.ROUTING_MAX_AGE))
+            if check_github else None,
         )
         fresh = [
             ev for ev in unread
-            if ev["id"] not in already_delivered and not wake.turn_cap_exceeded(ev.get("turn"), max_turns)
+            if not wake.turn_cap_exceeded(ev.get("turn"), max_turns)
         ]
         if not fresh:
             print("{}")

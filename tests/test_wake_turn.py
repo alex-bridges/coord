@@ -60,6 +60,20 @@ class WakeTurnTests(base.WakeTestBase):
             self.assertEqual(wake.wait_for_messages(self.gh, b, timeout=0.05)["items"], [])
             self.assertEqual(self.send(b, "--to", a), (2, False))
 
+    def test_already_taken_handoff_restores_turn_history_on_another_machine(self):
+        a, b = base.AGENT_A, base.AGENT_B
+        self.assertEqual(self.send(a, "--handoff", "--to", b), (1, True))
+        command = ["handoff", "take", str(self.api.comments[-1]["id"])]
+        self.assertEqual(self.run_cli(command, b)[0], EXIT_OK)
+        self.assertEqual(len(self.api.comments), 2)
+        with mock.patch.dict(os.environ, {"COORD_CACHE_DIR": os.path.join(self.tmp.name, "peer")}), \
+                mock.patch.object(self.api, "rest_paginated", return_value=self.api.comments):
+            code, out, err = self.run_cli(command, b)
+            self.assertEqual(code, EXIT_OK, err)
+            self.assertIn("already yours", out)
+            self.assertEqual(len(self.api.comments), 2)
+            self.assertEqual(self.send(b, "--to", a), (2, False))
+
     def test_issue_cap_survives_board_only_read_and_explicit_resets_work(self):
         a, b = base.AGENT_A, base.AGENT_B
         self.assertEqual(self.send(a, "--on", "42"), (1, True))
@@ -191,3 +205,52 @@ class WakeTurnTests(base.WakeTestBase):
                 self.assertEqual(code, EXIT_OK, err)
                 self.assertNotIn("reply: coord send", out)
                 self.assertIn("keep listening: coord wait", out)
+
+    def test_inbox_newer_than_board_caps_direct_reply_without_redelivering(self):
+        a, b = base.AGENT_A, base.AGENT_B
+        board = self.api.board()
+        message = {"kind": "msg", "v": 1, "agent": a, "to": [b], "turn": 8}
+        sent = self.api.add(1001, marker.compose("your turn", message), at=snapshot.iso(snapshot.now_utc()))
+        code, out, err = self.run_cli(["inbox", "--json"], b, board=board)
+        self.assertEqual(code, EXIT_OK, err)
+        self.assertEqual([item["id"] for item in json.loads(out)["items"]], [sent["id"]])
+        self.assertEqual(cache.load_snapshot(self.gh.repo, 60)["messages"], [])
+        self.assertEqual(cache.load_mailboxes(self.gh.repo), [1001])
+        code, out, err = self.run_cli(["send", "--to", a, "reply"], b, env_extra={"COORD_SEND_AUTO_WAKE": "0"})
+        self.assertEqual(code, EXIT_OK, err)
+        reply = marker.decode(self.api.comments[-1]["body"])
+        self.assertEqual((reply["turn"], reply.get("wake", True)), (9, False))
+        received = cache.read_events(self.gh.repo)[0]
+        self.assertEqual(received["id"], sent["id"])
+        self.assertEqual(wake.dispatch_wakes(self.gh.repo, received, [b], dry_run=True)[0]["status"], "already-read")
+        self.assertEqual(json.loads(self.run_cli(["hook", "stop"], b, stdin_text="{}")[1]), {})
+
+    def test_inbox_history_only_uses_delivered_trusted_messages_and_ignores_acks(self):
+        a, b = base.AGENT_A, base.AGENT_B
+        board = self.api.board()
+        now = snapshot.iso(snapshot.now_utc())
+        message = {"kind": "msg", "v": 1, "agent": a, "to": [b], "on": 42, "turn": 8}
+        self.api.add(42, marker.compose("expired", message),
+                     at=snapshot.iso(snapshot.now_utc() - dt.timedelta(hours=1)))
+        sent = self.api.add(42, marker.compose("new request", dict(message, handoff=True)), at=now)
+        ack = self.api.add(42, marker.compose("receipt", {"kind": "msg", "v": 1, "agent": a,
+                                                          "to": [b], "on": 42, "ack": 7000}), at=now)
+        self.api.add(42, marker.compose("forged", dict(message, turn=1)), at=now, login="outsider")
+        other = self.api.add(42, marker.compose("unrelated", dict(message, to=[base.AGENT_C], turn=1)), at=now)
+        # Review comment IDs have their own namespace. A delivered review must
+        # not make an unrelated issue comment with the same ID eligible.
+        review = dict(other, pull_request_url="https://api.github.com/repos/o/r/pulls/42",
+                      body=marker.compose("review", dict(message, turn=1)))
+
+        def fetch(path):
+            return [review] if "pulls/comments" in path else self.api.comments
+
+        with mock.patch.object(self.api, "rest_paginated", side_effect=fetch):
+            code, out, err = self.run_cli(["inbox", "--json"], b, board=board)
+        self.assertEqual(code, EXIT_OK, err)
+        self.assertEqual(len(json.loads(out)["items"]), 5)
+        events = cache.read_events(self.gh.repo)
+        self.assertEqual([event["id"] for event in events], [sent["id"], ack["id"]])
+        self.assertEqual(events[-1]["handoffRecord"]["payload"]["ack"], 7000)
+        self.assertEqual(cache.load_mailboxes(self.gh.repo), [])
+        self.assertEqual(self.send(b, "--on", "42"), (9, False))

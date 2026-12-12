@@ -1171,15 +1171,35 @@ def _matching_unread_events(
     *,
     since_dt: dt.datetime,
     seen_ids: Set[int],
-    unread: Optional[Sequence[Dict[str, Any]]] = None,
+    initial_events: Sequence[Dict[str, Any]] = (),
+    refresh: Optional[Callable[[Set[int]], Optional[Dict[str, Any]]]] = None,
     on_filter: Optional[int] = None,
     from_filter: Optional[str] = None,
     include_fyi: bool = False,
     any_author: bool = False,
 ) -> List[Dict[str, Any]]:
+    events = list(_unread_events(repo, snap, since_dt, seen_ids, initial_events))
+    # Stop hooks and standalone listeners need the same current ownership data.
+    # Direct messages and explicit --on subscriptions do not need a board read.
+    if refresh is not None and on_filter is None:
+        pending = {ev["id"] for ev in events
+                   if ev.get("trusted") and ev.get("from") != me
+                   and (include_fyi or ev.get("wake") is not False)
+                   and (not from_filter or identity.matches(from_filter, ev.get("from") or ""))
+                   and any(a.startswith("#") for a in ev.get("to") or [])}
+        if snap and snap.get("cacheAgeSeconds", 0) <= ROUTING_MAX_AGE:
+            pending.difference_update(msg.get("id") for msg in snap.get("messages") or [])
+        if pending:
+            fresh = refresh(pending)
+            if fresh is not None:
+                snap = fresh
+                events = list(_unread_events(repo, snap, since_dt, seen_ids, initial_events))
+            else:
+                # A previous claimant must not consume a message during a hold.
+                events = [ev for ev in events if ev["id"] not in pending
+                          or any(identity.matches(a, me) for a in ev.get("to") or [])]
     mine = _work_numbers(snap, me, branch)
     items: List[Dict[str, Any]] = []
-    events = unread if unread is not None else _unread_events(repo, snap, since_dt, seen_ids)
     for ev in events:
         if on_filter is None and snap and ev.get("trusted") and any(
             a.startswith("#") for a in ev.get("to") or []
@@ -1254,52 +1274,36 @@ def wait_for_messages(
                             started_at=snapshot.iso(started_dt), from_agent=from_agent)
     delivered_all: List[Dict[str, Any]] = []
     initial_events: List[Dict[str, Any]] = []
-    routed: Set[int] = set()
     next_refresh = 0.0
     retry_refresh = False
     last_stat = None
     last_poll_mono = -1e9
     deadline = (get_now() + timeout) if timeout > 0 else None
 
+    def refresh(pending: Set[int]) -> Optional[Dict[str, Any]]:
+        nonlocal snap, next_refresh, retry_refresh
+        now = get_now()
+        if now >= next_refresh:
+            next_refresh = now + interval
+            fresh = _routing_board(gh, pending, (poll_wall or time.time)(), ROUTING_MAX_AGE)
+            if fresh is not None:
+                snap = fresh
+                return fresh
+        retry_refresh = True
+        return None
+
     def check_now(force_check: bool = False) -> List[Dict[str, Any]]:
-        nonlocal last_stat, snap, next_refresh, retry_refresh
+        nonlocal last_stat, snap, retry_refresh
         # A watcher can resolve a thread to this listener by refreshing only the board.
         st = (_file_stamp(cache.events_path(gh.repo)), _file_stamp(cache.snapshot_path(gh.repo)))
-        now = get_now()
-        if not force_check and not initial_events and st == last_stat and not (retry_refresh and now >= next_refresh):
+        if not force_check and not initial_events and st == last_stat and not (retry_refresh and get_now() >= next_refresh):
             return []
-        if last_stat and st[1] != last_stat[1]:
-            routed.clear()
         last_stat = st
+        retry_refresh = False
         snap = cache.load_snapshot(gh.repo, float("inf")) or snap
-        unread = list(_unread_events(gh.repo, snap, since_dt, seen_ids, initial_events))
-        # Explicit --on subscriptions and direct addresses need no claim lookup.
-        if on_number is None:
-            needed = {ev["id"] for ev in unread
-                      if ev.get("trusted") and ev.get("from") != me
-                      and (include_fyi or ev.get("wake") is not False)
-                      and (not from_agent or identity.matches(from_agent, ev.get("from") or ""))
-                      and any(a.startswith("#") for a in ev.get("to") or [])}
-            pending = needed - routed
-            if snap and snap.get("cacheAgeSeconds", 0) <= ROUTING_MAX_AGE:
-                pending.difference_update(msg.get("id") for msg in snap.get("messages") or [])
-            if pending and now >= next_refresh:
-                next_refresh = now + interval
-                fresh = _routing_board(gh, pending, (poll_wall or time.time)(), ROUTING_MAX_AGE)
-                if fresh is not None:
-                    snap = fresh
-                    unread = list(_unread_events(gh.repo, snap, since_dt, seen_ids, initial_events))
-                    routed.update(needed)
-                    pending.clear()
-            retry_refresh = bool(pending)
-            if pending:
-                # A previous claimant must not consume a message while a refresh
-                # is blocked. Direct addresses remain available on the local bus.
-                unread = [ev for ev in unread if ev["id"] not in pending
-                          or any(identity.matches(a, me) for a in ev.get("to") or [])]
         matches = _matching_unread_events(
             gh.repo, me, branch, snap,
-            since_dt=since_dt, seen_ids=seen_ids, unread=unread,
+            since_dt=since_dt, seen_ids=seen_ids, initial_events=initial_events, refresh=refresh,
             on_filter=on_number, from_filter=from_agent,
             include_fyi=include_fyi, any_author=any_author,
         )

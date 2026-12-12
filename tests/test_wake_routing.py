@@ -153,6 +153,38 @@ class RoutingTests(WakeTestBase):
         self.assertEqual(result["status"], "message")
         build.assert_not_called()
 
+    def test_checked_stop_hook_refreshes_thread_ownership_without_a_daemon(self):
+        self.message(target="#42", minutes=0)
+        current = self.api.board(claims=[{"agent": AGENT_B, "issue": 42}])
+        # The mocked CLI builds a board by calling self.api.board().
+        with mock.patch.object(self.api, "board", return_value=current) as build:
+            cmd = ["hook", "stop", "--harness", "claude", "--check-github"]
+            code, out, err = self.run_cli(cmd, AGENT_B, stdin_text="{}")
+            self.assertEqual(code, 0, err)
+            self.assertEqual(json.loads(out).get("decision"), "block")
+            self.assertEqual(json.loads(self.run_cli(cmd, AGENT_B, stdin_text="{}")[1]), {})
+            build.assert_called_once()
+
+    def test_stop_hook_refresh_obeys_opt_in_and_live_budget(self):
+        msg = self.message(target="#42", minutes=0)
+        cache.store_snapshot(self.gh.repo, self.api.board())
+        cache.invalidate_snapshot(self.gh.repo)
+        cache.append_event(self.gh.repo, wake.event_from_comment(msg, self.gh.repo))
+        current = self.api.board(claims=[{"agent": AGENT_B, "issue": 42}])
+        with mock.patch.object(self.api, "board", return_value=current) as build:
+            cmd = ["hook", "stop", "--harness", "claude"]
+            self.assertEqual(json.loads(self.run_cli(cmd, AGENT_B, stdin_text="{}")[1]), {})
+            now = snapshot.now_utc().timestamp()
+            cache.store_budget(self.gh.repo, {"core": {"remaining": 2, "used": 4998,
+                                                       "at": now, "reset": int(now) + 300}})
+            cmd.append("--check-github")
+            self.assertEqual(json.loads(self.run_cli(cmd, AGENT_B, stdin_text="{}")[1]), {})
+            build.assert_not_called()
+            self.assertFalse(self.api.calls)
+            cache.store_budget(self.gh.repo, {})
+            self.assertEqual(json.loads(self.run_cli(cmd, AGENT_B, stdin_text="{}")[1]).get("decision"), "block")
+            build.assert_called_once()
+
     def daemon(self):
         cache.store_endpoint(self.gh.repo, AGENT_B, {"harness": "codex", "codexThread": "current"})
         self.clock = snapshot.now_utc().timestamp()
